@@ -1,0 +1,90 @@
+{
+    "description": "extension to create QTI items",
+    "type": "tao-extension",
+    "authors": [
+        {
+            "name": "Open Assessment Technologies S.A.",
+            "homepage": "http://www.taotesting.com"
+        },
+        {
+            "name": "J\u00e9r\u00f4me Bogaerts",
+            "role": "Developer"
+        },
+        {
+            "name": "Joel Bout",
+            "role": "Developer"
+        },
+        {
+            "name": "Bertrand Chevrier",
+            "role": "Developer"
+        },
+        {
+            "name": "Lionel Lecaque",
+            "role": "Developer"
+        },
+        {
+            "name": "Patrick Plichart",
+            "role": "Developer"
+        },
+        {
+            "name": "Dieter Raber",
+            "role": "Developer"
+        },
+        {
+            "name": "Somsack Sipasseuth",
+            "role": "Developer"
+        }
+    ],
+    "support": {
+        "forum": "http://forum.taotesting.com",
+        "issues": "http://forge.taotesting.com"
+    },
+    "keywords": [
+        "tao",
+        "oat",
+        "QTI",
+        "computer-based-assessment"
+    ],
+    "homepage": "http://www.taotesting.com",
+    "license": [
+        "GPL-2.0-only"
+    ],
+    "extra": {
+        "tao-extension-name": "taoQtiItem",
+        "npm-bridge": {
+            "arguments": [
+                "--prefix",
+                "views"
+            ]
+        }
+    },
+    "minimum-stability": "dev",
+    "require": {
+        "ext-simplexml": "*",
+        "naneau/semver": "~0.0.7",
+        "oat-sa/extension-tao-backoffice": "7.1.6",
+        "oat-sa/extension-tao-item": "13.7.3.4",
+        "oat-sa/extension-tao-test": "16.5.2",
+        "oat-sa/generis": "17.3.0",
+        "oat-sa/lib-tao-qti": "^7.8.1",
+        "oat-sa/oatbox-extension-installer": "~1.1||dev-master",
+        "oat-sa/tao-core": "56.13.1.6",
+        "oat-sa/extension-tao-itemqti": "dev-release-1111.2222.3333 as v32.17.4.4"
+    },
+    "autoload": {
+        "psr-4": {
+            "oat\\taoQtiItem\\": ""
+        }
+    },
+    "repositories": [
+        {
+            "type": "vcs",
+            "url": "https://github.com/oat-sa/extension-tao-itemqti.git"
+        }
+    ],
+    "config": {
+        "allow-plugins": {
+            "oat-sa/*": true
+        }
+    }
+}
