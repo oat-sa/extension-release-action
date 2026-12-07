@@ -601,7 +601,7 @@ jobs:
           )"
 
           gh pr create \
-            --title "Backport #${SOURCE_PR_NUMBER} to ${NEW_TAG} [skip ci]" \
+            --title "Backport #${SOURCE_PR_NUMBER} to ${NEW_TAG}" \
             --body "$BODY" \
             --base "$BACKPORT_BRANCH" \
             --head "$TMP_BRANCH"
