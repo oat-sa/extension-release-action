@@ -49,7 +49,7 @@ on:
         type: string
         default: ''
       TAO_BUILD_FE:
-        description: 'Frontend bundle build mode. auto: build only when frontend source files or package.json/package-lock.json changed; yes/true: always build and allow a release even with no new commits since the last tag; no/false: never build.'
+        description: 'Frontend build mode. auto: build when frontend sources, build config, or dependency manifests or lockfiles change, ignoring locales/ for backports; yes/true: always build; no/false: skip.'
         required: false
         type: string
         default: 'auto'
@@ -157,10 +157,10 @@ on:
         type: string
         default: 'chore: prepare release assets [skip ci]'
       TAO_FE_FILE_PATTERNS:
-        description: 'Extended regex matched against changed file paths to decide if frontend bundle preparation is required. Includes JS/CSS sources, views/build/, and package.json/package-lock.json so dependency updates rebuild bundles.'
+        description: 'Extended regex for frontend sources, build config, and dependency files that require a frontend rebuild.'
         required: false
         type: string
-        default: '\.(js|jsx|ts|tsx|mjs|cjs|css|scss|sass|less|vue|html|tpl)$|views/build/|(^|/)package(-lock)?\.json$'
+        default: '\.(js|jsx|ts|tsx|mjs|cjs|css|scss|sass|less|vue|html|tpl)$|views/build/|(^|/)(package(-lock)?\.json|npm-shrinkwrap\.json|(composer|yarn)\.lock|pnpm-lock\.yaml|bun\.lockb?)$'
       TAO_LOCALE_FILE_PATTERNS:
         description: 'Extended regex matched against changed file paths to decide if locale compilation is required.'
         required: false
@@ -438,7 +438,7 @@ jobs:
         env:
           VERSION_PREFIX: ${{ inputs.VERSION_PREFIX }}
           RELEASE_VERSION: ${{ inputs.RELEASE_VERSION }}
-          TAO_BUILD_FE: ${{ steps.backport_snapshot.outputs.platform_tag != '' && 'yes' || inputs.TAO_BUILD_FE }}
+          TAO_BUILD_FE: ${{ inputs.TAO_BUILD_FE }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: |
@@ -646,7 +646,8 @@ jobs:
         if: env.SKIP_RELEASE != 'true' && steps.new_version.outputs.reuse_existing_tag != 'true'
         env:
           TAO_FE_FILE_PATTERNS: ${{ inputs.TAO_FE_FILE_PATTERNS }}
-          TAO_BUILD_FE: ${{ steps.backport_snapshot.outputs.platform_tag != '' && 'yes' || inputs.TAO_BUILD_FE }}
+          TAO_BUILD_FE: ${{ inputs.TAO_BUILD_FE }}
+          BACKPORT: ${{ inputs.BACKPORT }}
         run: |
           NEEDS_FE_BUILD=false
           TAO_BUILD_FE="$(printf '%s' "${TAO_BUILD_FE:-auto}" | tr '[:upper:]' '[:lower:]')"
@@ -679,8 +680,11 @@ jobs:
               ;;
           esac
 
-          while read -r FILE || [ -n "$FILE" ]; do
+          while IFS= read -r FILE || [ -n "$FILE" ]; do
             [ -z "$FILE" ] && continue
+            if [ "$BACKPORT" = "true" ] && [[ "/$FILE" == */locales/* ]]; then
+              continue
+            fi
 
             if echo "$FILE" | grep -qiE "$TAO_FE_FILE_PATTERNS"; then
               echo "Frontend rebuild required due to changed file: $FILE"
