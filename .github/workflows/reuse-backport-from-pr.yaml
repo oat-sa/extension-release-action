@@ -88,6 +88,8 @@ jobs:
           RELEASE_VERSION_INPUT: ${{ inputs.RELEASE_VERSION }}
           SOURCE_PR_NUMBER: ${{ inputs.SOURCE_PR_NUMBER }}
           TAO_EXTENSION_PATH: ${{ inputs.TAO_EXTENSION_PATH }}
+          TAO_COMMUNITY_REPOSITORY: ${{ vars.TAO_COMMUNITY_REPOSITORY }}
+          TAO_CONSTRUCT_REPOSITORY: ${{ vars.TAO_CONSTRUCT_REPOSITORY }}
           GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
         run: |
           set -euo pipefail
@@ -101,17 +103,51 @@ jobs:
           VISIBILITY="$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)"
           MONTH="${BACKPORT_TARGET/-/.}"
           case "$VISIBILITY" in
-            public) PLATFORM_REPO=oat-sa/tao-community; PLATFORM_LINE="$MONTH" ;;
-            private|internal) PLATFORM_REPO=oat-sa/tao-construct; PLATFORM_LINE="construct-$MONTH" ;;
+            public)
+              DEFAULT_PLATFORM_REPO=oat-sa/tao-community
+              PLATFORM_REPO="${TAO_COMMUNITY_REPOSITORY:-$DEFAULT_PLATFORM_REPO}"
+              PLATFORM_LINE="$MONTH"
+              ;;
+            private|internal)
+              DEFAULT_PLATFORM_REPO=oat-sa/tao-construct
+              PLATFORM_REPO="${TAO_CONSTRUCT_REPOSITORY:-$DEFAULT_PLATFORM_REPO}"
+              PLATFORM_LINE="construct-$MONTH"
+              ;;
             *) echo "::error::Cannot determine the visibility of $GITHUB_REPOSITORY."; exit 1 ;;
           esac
+
+          if ! [[ "$PLATFORM_REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] || ! git check-ref-format "refs/heads/platform/$PLATFORM_REPO"; then
+            echo "::error::Set the TAO platform repository as owner/repository."
+            exit 1
+          fi
+
+          latest_platform_tag() {
+            local line="$1" tags
+            tags="$(gh api "repos/$PLATFORM_REPO/git/matching-refs/tags/$line" --jq '.[] | .ref | ltrimstr("refs/tags/")')" || return 1
+            awk -v line="$line" '$0 == line || (index($0, line ".") == 1 && substr($0, length(line) + 2) ~ /^[1-9][0-9]*$/)' <<< "$tags" | sort -V | tail -n 1
+          }
+
+          PLATFORM_TAG="$(latest_platform_tag "$PLATFORM_LINE")"
+          if [ -z "$PLATFORM_TAG" ] && [ "$PLATFORM_REPO" != "$DEFAULT_PLATFORM_REPO" ] && [ "$PLATFORM_LINE" != "$MONTH" ]; then
+            PLATFORM_LINE="$MONTH"
+            PLATFORM_TAG="$(latest_platform_tag "$PLATFORM_LINE")"
+          fi
+          if [ -z "$PLATFORM_TAG" ]; then
+            echo "::error::No TAO release found in $PLATFORM_REPO for $BACKPORT_TARGET."
+            exit 1
+          fi
+
+          PLATFORM_LINE_ID="$PLATFORM_LINE"
+          if [ "$PLATFORM_REPO" != "$DEFAULT_PLATFORM_REPO" ]; then
+            PLATFORM_LINE_ID="$PLATFORM_REPO@$PLATFORM_LINE"
+          fi
 
           # An unreleased PR on this line must publish before a new PR can build on it.
           for REF in $(git for-each-ref --format='%(refname:strip=3)' refs/remotes/origin/backport/); do
             TAG="$VERSION_PREFIX${REF#backport/}"
             if git show-ref --verify --quiet "refs/tags/$TAG"; then
               ANNOTATION="$(git for-each-ref --format='%(contents)' "refs/tags/$TAG")"
-              grep -Fxq "TAO-Backport-Line: $PLATFORM_LINE" <<< "$ANNOTATION" || continue
+              grep -Fxq "TAO-Backport-Line: $PLATFORM_LINE_ID" <<< "$ANNOTATION" || continue
               grep -Fxq "TAO-Backport-Source: $SOURCE_PR_NUMBER" <<< "$ANNOTATION" || continue
             fi
             PRS="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$REF" --state all --limit 100 \
@@ -119,6 +155,11 @@ jobs:
               --jq '.[] | select(.isCrossRepository == false and .state != "CLOSED") | [.number,.headRefName] | @tsv')"
             while IFS=$'\t' read -r PR_NUMBER HEAD_REF; do
               [[ "${HEAD_REF:-}" == tmp-backport-pr-*-tao-"$PLATFORM_LINE"-* || "${HEAD_REF:-}" == tmp-backport-pr-*-tao-"$PLATFORM_LINE".* ]] || continue
+              if [[ "$HEAD_REF" == */* ]]; then
+                [[ "$HEAD_REF" == */"$PLATFORM_REPO" ]] || continue
+              elif [ "$PLATFORM_REPO" != "$DEFAULT_PLATFORM_REPO" ]; then
+                continue
+              fi
               if [[ "$HEAD_REF" == "tmp-backport-pr-$SOURCE_PR_NUMBER-"* ]]; then
                 echo "This backport already has PR #$PR_NUMBER."
                 {
@@ -133,12 +174,6 @@ jobs:
             done <<< "$PRS"
           done
 
-          TAGS="$(gh api "repos/$PLATFORM_REPO/git/matching-refs/tags/$PLATFORM_LINE" --jq '.[] | .ref | ltrimstr("refs/tags/")')"
-          PLATFORM_TAG="$(awk -v line="$PLATFORM_LINE" '$0 == line || (index($0, line ".") == 1 && substr($0, length(line) + 2) ~ /^[1-9][0-9]*$/)' <<< "$TAGS" | sort -V | tail -n 1)"
-          if [ -z "$PLATFORM_TAG" ]; then
-            echo "::error::No TAO release found in $PLATFORM_REPO for $BACKPORT_TARGET."
-            exit 1
-          fi
           PLATFORM_COMMIT="$(gh api "repos/$PLATFORM_REPO/commits/$PLATFORM_TAG" --jq .sha)"
           [[ "$PLATFORM_COMMIT" =~ ^[0-9a-f]{40}$ ]]
 
@@ -168,7 +203,7 @@ jobs:
           TAG_LINES="$(git for-each-ref --sort=-version:refname \
             --format='%(refname:strip=2)%09%(objecttype)%09%(trailers:key=TAO-Backport-Line,valueonly,separator=%2C)' refs/tags)"
           while IFS=$'\t' read -r TAG OBJECT_TYPE TAG_LINE; do
-            [[ "$OBJECT_TYPE" == tag && "$TAG_LINE" == "$PLATFORM_LINE" ]] || continue
+            [[ "$OBJECT_TYPE" == tag && "$TAG_LINE" == "$PLATFORM_LINE_ID" ]] || continue
             if git merge-base --is-ancestor "refs/tags/$TAG" "refs/tags/$BASE_TAG"; then
               continue
             fi
@@ -185,7 +220,6 @@ jobs:
           {
             echo "PLATFORM_TAG=$PLATFORM_TAG"
             echo "PLATFORM_COMMIT=$PLATFORM_COMMIT"
-            echo "PLATFORM_LINE=$PLATFORM_LINE"
             echo "PLATFORM_REPO=$PLATFORM_REPO"
             echo "BASE_TAG=$BASE_TAG"
             echo "PARENT_REF=$PARENT_REF"
@@ -369,7 +403,7 @@ jobs:
           TMP_BRANCH="tmp-backport-pr-${SOURCE_PR_NUMBER}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           if [ -n "${PLATFORM_TAG:-}" ]; then
             # The merge event carries this ref even when GitHub deletes the head branch.
-            TMP_BRANCH="tmp-backport-pr-${SOURCE_PR_NUMBER}-tao-${PLATFORM_TAG}-${PLATFORM_COMMIT}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            TMP_BRANCH="tmp-backport-pr-${SOURCE_PR_NUMBER}-tao-${PLATFORM_TAG}-${PLATFORM_COMMIT}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/${PLATFORM_REPO}"
           fi
           echo "TMP_BRANCH=${TMP_BRANCH}" >> "$GITHUB_ENV"
 

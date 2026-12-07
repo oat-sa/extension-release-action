@@ -206,6 +206,7 @@ jobs:
       changed_locales: ${{ steps.detect_locale_changes.outputs.CHANGED_LOCALES }}
       platform_tag: ${{ steps.backport_snapshot.outputs.platform_tag }}
       platform_commit: ${{ steps.backport_snapshot.outputs.platform_commit }}
+      platform_repo: ${{ steps.backport_snapshot.outputs.platform_repo }}
       platform_line: ${{ steps.backport_snapshot.outputs.platform_line }}
       source_pr: ${{ steps.backport_snapshot.outputs.source_pr }}
 
@@ -241,11 +242,14 @@ jobs:
         env:
           BACKPORT: ${{ inputs.BACKPORT }}
           PR_HEAD: ${{ inputs.TAO_BACKPORT_HEAD }}
+          TAO_COMMUNITY_REPOSITORY: ${{ vars.TAO_COMMUNITY_REPOSITORY }}
+          TAO_CONSTRUCT_REPOSITORY: ${{ vars.TAO_CONSTRUCT_REPOSITORY }}
           GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
         run: |
           set -euo pipefail
 
-          if [ "$BACKPORT" != true ] || ! [[ "$PR_HEAD" =~ ^tmp-backport-pr-([0-9]+)-tao-(.+)-([0-9a-f]{40})-[0-9]+-[0-9]+$ ]]; then
+          SNAPSHOT_REF="${PR_HEAD%%/*}"
+          if [ "$BACKPORT" != true ] || ! [[ "$SNAPSHOT_REF" =~ ^tmp-backport-pr-([0-9]+)-tao-(.+)-([0-9a-f]{40})-[0-9]+-[0-9]+$ ]]; then
             echo "::error::Invalid monthly backport head ref."
             exit 1
           fi
@@ -258,14 +262,46 @@ jobs:
           fi
           PLATFORM_LINE="${BASH_REMATCH[1]}"
           REPO_VISIBILITY="$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)"
+          case "$REPO_VISIBILITY" in
+            public)
+              DEFAULT_PLATFORM_REPO=oat-sa/tao-community
+              CONFIGURED_REPO="${TAO_COMMUNITY_REPOSITORY:-$DEFAULT_PLATFORM_REPO}"
+              ;;
+            private|internal)
+              DEFAULT_PLATFORM_REPO=oat-sa/tao-construct
+              CONFIGURED_REPO="${TAO_CONSTRUCT_REPOSITORY:-$DEFAULT_PLATFORM_REPO}"
+              ;;
+            *) echo "::error::Cannot determine the visibility of $GITHUB_REPOSITORY."; exit 1 ;;
+          esac
+
+          # Backport PRs opened before repo overrides used the standard platform for their visibility.
+          PLATFORM_REPO="$DEFAULT_PLATFORM_REPO"
+          if [[ "$PR_HEAD" == */* ]]; then
+            PLATFORM_REPO="${PR_HEAD#*/}"
+            if ! [[ "$PLATFORM_REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] || [ "$PLATFORM_REPO" != "$CONFIGURED_REPO" ]; then
+              echo "::error::Backport PR records $PLATFORM_REPO, but the configured platform is $CONFIGURED_REPO."
+              exit 1
+            fi
+          fi
+
           case "$REPO_VISIBILITY:$PLATFORM_TAG" in
-            private:construct-*|internal:construct-*|public:[0-9]*) ;;
+            public:[0-9]*|private:construct-*|internal:construct-*) ;;
+            private:[0-9]*|internal:[0-9]*)
+              if [ "$PLATFORM_REPO" = "$DEFAULT_PLATFORM_REPO" ]; then
+                echo "::error::The default Construct repository requires a construct- release tag."
+                exit 1
+              fi
+              ;;
             *) echo "::error::TAO release does not match the visibility of the extension repository."; exit 1 ;;
           esac
 
+          if [ "$PLATFORM_REPO" != "$DEFAULT_PLATFORM_REPO" ]; then
+            PLATFORM_LINE="$PLATFORM_REPO@$PLATFORM_LINE"
+          fi
           {
             echo "platform_tag=$PLATFORM_TAG"
             echo "platform_commit=$PLATFORM_COMMIT"
+            echo "platform_repo=$PLATFORM_REPO"
             echo "platform_line=$PLATFORM_LINE"
             echo "source_pr=$SOURCE_PR"
           } >> "$GITHUB_OUTPUT"
@@ -834,6 +870,7 @@ jobs:
       CHANGED_LOCALES: ${{ needs.plan.outputs.changed_locales }}
       PLATFORM_TAG: ${{ needs.plan.outputs.platform_tag }}
       PLATFORM_COMMIT: ${{ needs.plan.outputs.platform_commit }}
+      PLATFORM_REPO: ${{ needs.plan.outputs.platform_repo }}
 
     steps:
       - name: Checkout repository
@@ -960,19 +997,15 @@ jobs:
               *) echo "::error::The backported extension must be inside the checked out repository."; exit 1 ;;
             esac
 
-            local package version platform file before after
+            local package version file before after
             package="$(jq -er '.name | select(type == "string" and length > 0)' "$source/composer.json")"
             version="${NEW_TAG#"$VERSION_PREFIX"}"
-            case "$PLATFORM_TAG" in
-              construct-*) platform=oat-sa/tao-construct ;;
-              *) platform=oat-sa/tao-community ;;
-            esac
 
             TAO_ROOT_DIR="$(mktemp -d "$RUNNER_TEMP/tao-backport.XXXXXX")"
             cd "$TAO_ROOT_DIR"
-            echo "Building $package $version against $platform@$PLATFORM_TAG ($PLATFORM_COMMIT)."
+            echo "Building $package $version against $PLATFORM_REPO@$PLATFORM_TAG ($PLATFORM_COMMIT)."
             for file in composer.json composer.lock; do
-              gh api -H 'Accept: application/vnd.github.raw+json' "repos/$platform/contents/$file?ref=$PLATFORM_COMMIT" > "$file"
+              gh api -H 'Accept: application/vnd.github.raw+json' "repos/$PLATFORM_REPO/contents/$file?ref=$PLATFORM_COMMIT" > "$file"
             done
             if ! jq -e --arg pkg "$package" 'any(.packages[]; .name == $pkg)' composer.lock >/dev/null; then
               echo "::error::$package is missing from the recorded TAO lockfile."
@@ -1003,7 +1036,7 @@ jobs:
             git config --global --replace-all url.https://github.com/.insteadOf git@github.com: '^git@github\.com:$'
             git config --global --replace-all url.https://github.com/.insteadOf ssh://git@github.com/ '^ssh://git@github\.com/$'
             if ! composer update "$package" --no-install --no-plugins --no-scripts "${flags[@]}"; then
-              echo "::error::Could not install $package $version with the locked dependencies of $platform@$PLATFORM_TAG."
+              echo "::error::Could not install $package $version with the locked dependencies of $PLATFORM_REPO@$PLATFORM_TAG."
               exit 1
             fi
             after="$(locked_dependencies)"
@@ -1958,8 +1991,8 @@ jobs:
           else
             TAG_MESSAGE="Backport release $NEW_TAG"
             if [ -n "$PLATFORM_LINE" ]; then
-              printf -v TAG_MESSAGE '%s\n\nTAO-Backport-Line: %s\nTAO-Backport-Source: %s\nTAO-Backport-Snapshot: %s (%s)' \
-                "$TAG_MESSAGE" "$PLATFORM_LINE" "$SOURCE_PR" "$PLATFORM_TAG" "$PLATFORM_COMMIT"
+              printf -v TAG_MESSAGE '%s\n\nTAO-Backport-Line: %s\nTAO-Backport-Source: %s\nTAO-Backport-Snapshot: %s@%s (%s)' \
+                "$TAG_MESSAGE" "$PLATFORM_LINE" "$SOURCE_PR" "$PLATFORM_REPO" "$PLATFORM_TAG" "$PLATFORM_COMMIT"
             fi
             git tag -a "$NEW_TAG" -m "$TAG_MESSAGE"
             git push origin "${NEW_TAG}"
