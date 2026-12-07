@@ -15,6 +15,8 @@
 #         contents: write
 #         pull-requests: write
 #       secrets: inherit
+# Define SEMVER_GH_TOKEN with Contents read access to any private TAO platform
+# used to resolve backports, plus the required write access to this extension.
 #
 name: Backport from PR comment (Reusable)
 

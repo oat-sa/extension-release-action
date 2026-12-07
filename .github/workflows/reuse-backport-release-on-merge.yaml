@@ -22,6 +22,8 @@
 #         RELEASE_REF: ${{ github.event.pull_request.base.ref }}
 #         TAO_EXTENSION_NAME: my-extension
 #       secrets: inherit
+# Define SEMVER_GH_TOKEN with Contents read access to a private TAO platform and
+# its private dependencies, plus the required write access to this extension.
 #
 name: Backport release after merge (Reusable)
 
@@ -110,6 +112,7 @@ jobs:
     outputs:
       release_version: ${{ steps.resolve.outputs.release_version }}
       backport_head: ${{ steps.resolve.outputs.backport_head }}
+      merge_sha: ${{ steps.resolve.outputs.merge_sha }}
     steps:
       - name: Resolve RELEASE_VERSION
         id: resolve
@@ -121,20 +124,23 @@ jobs:
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           PR_BASE: ${{ github.event.pull_request.base.ref }}
           PR_MERGED: ${{ github.event.pull_request.merged }}
+          PR_MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
         run: |
           set -euo pipefail
 
           if [[ "$PR_HEAD" == tmp-backport-pr-*-tao-* ]]; then
             VERSION="${RELEASE_REF#backport/}"
-            if [ "$PR_MERGED" != "true" ] || [ "$PR_HEAD_REPO" != "$GITHUB_REPOSITORY" ] \
+            if [ "$PR_MERGED" != "true" ] || ! grep -Fxiq -- "$GITHUB_REPOSITORY" <<< "$PR_HEAD_REPO" \
                 || [ "$PR_BASE" != "backport/$VERSION" ] || [ "$PR_BASE" != "$RELEASE_REF" ] \
                 || [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+){3}$ ]] \
+                || [[ ! "$PR_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] \
                 || { [ -n "$RELEASE_VERSION" ] && [ "${RELEASE_VERSION#"$VERSION_PREFIX"}" != "$VERSION" ]; }; then
               echo "::error::Monthly backport release does not match the merged PR or its reserved version."
               exit 1
             fi
             RELEASE_VERSION="$VERSION"
             echo "backport_head=$PR_HEAD" >> "$GITHUB_OUTPUT"
+            echo "merge_sha=$PR_MERGE_SHA" >> "$GITHUB_OUTPUT"
           elif [ -z "$RELEASE_VERSION" ]; then
             if [[ "$RELEASE_REF" =~ ^backport/(.+)$ ]]; then
               RELEASE_VERSION="${BASH_REMATCH[1]}"
@@ -157,6 +163,7 @@ jobs:
       BACKPORT: true
       RELEASE_REF: ${{ inputs.RELEASE_REF }}
       TAO_BACKPORT_HEAD: ${{ needs.resolve-version.outputs.backport_head }}
+      TAO_BACKPORT_MERGE_SHA: ${{ needs.resolve-version.outputs.merge_sha }}
       RELEASE_VERSION: ${{ needs.resolve-version.outputs.release_version }}
       VERSION_PREFIX: ${{ inputs.VERSION_PREFIX }}
       DEV_BRANCH: ${{ inputs.DEV_BRANCH }}

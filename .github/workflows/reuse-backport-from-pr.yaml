@@ -52,7 +52,7 @@ on:
         default: oat-github-bot@taotesting.com
     secrets:
       SEMVER_GH_TOKEN:
-        description: 'Token with contents and pull-request write access.'
+        description: 'Token with contents and pull-request write access to this repository and read access to any private TAO platform repository used for backports.'
         required: false
 
 concurrency:
@@ -91,6 +91,7 @@ jobs:
           TAO_COMMUNITY_REPOSITORY: ${{ vars.TAO_COMMUNITY_REPOSITORY }}
           TAO_CONSTRUCT_REPOSITORY: ${{ vars.TAO_CONSTRUCT_REPOSITORY }}
           GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
+          HAS_PLATFORM_TOKEN: ${{ secrets.SEMVER_GH_TOKEN != '' }}
         run: |
           set -euo pipefail
 
@@ -120,10 +121,17 @@ jobs:
             echo "::error::Set the TAO platform repository as owner/repository."
             exit 1
           fi
+          PLATFORM_REPO="$(printf '%s' "$PLATFORM_REPO" | tr '[:upper:]' '[:lower:]')"
 
           latest_platform_tag() {
             local line="$1" tags
-            tags="$(gh api "repos/$PLATFORM_REPO/git/matching-refs/tags/$line" --jq '.[] | .ref | ltrimstr("refs/tags/")')" || return 1
+            if ! tags="$(gh api "repos/$PLATFORM_REPO/git/matching-refs/tags/$line" --jq '.[] | .ref | ltrimstr("refs/tags/")')"; then
+              echo "::error::Cannot read TAO releases in $PLATFORM_REPO." >&2
+              if [ "$HAS_PLATFORM_TOKEN" != true ]; then
+                echo "::error::For a private TAO platform, pass SEMVER_GH_TOKEN with Contents read access to $PLATFORM_REPO." >&2
+              fi
+              return 1
+            fi
             awk -v line="$line" '$0 == line || (index($0, line ".") == 1 && substr($0, length(line) + 2) ~ /^[1-9][0-9]*$/)' <<< "$tags" | sort -V | tail -n 1
           }
 
@@ -142,13 +150,30 @@ jobs:
             PLATFORM_LINE_ID="$PLATFORM_REPO@$PLATFORM_LINE"
           fi
 
+          is_published() {
+            [ "$(gh release view "$1" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = false ]
+          }
+
+          matches_platform_line() {
+            local line
+            line="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+            [ "${line#"$DEFAULT_PLATFORM_REPO@"}" = "$PLATFORM_LINE_ID" ]
+          }
+
           # An unreleased PR on this line must publish before a new PR can build on it.
           for REF in $(git for-each-ref --format='%(refname:strip=3)' refs/remotes/origin/backport/); do
             TAG="$VERSION_PREFIX${REF#backport/}"
             if git show-ref --verify --quiet "refs/tags/$TAG"; then
               ANNOTATION="$(git for-each-ref --format='%(contents)' "refs/tags/$TAG")"
-              grep -Fxq "TAO-Backport-Line: $PLATFORM_LINE_ID" <<< "$ANNOTATION" || continue
-              grep -Fxq "TAO-Backport-Source: $SOURCE_PR_NUMBER" <<< "$ANNOTATION" || continue
+              TAG_LINE="$(git for-each-ref --format='%(trailers:key=TAO-Backport-Line,valueonly,separator=%2C)' "refs/tags/$TAG")"
+              matches_platform_line "$TAG_LINE" || continue
+              if ! grep -Fxq "TAO-Backport-Source: $SOURCE_PR_NUMBER" <<< "$ANNOTATION"; then
+                if ! is_published "$TAG"; then
+                  echo "::error::Backport $TAG must publish a GitHub Release before the next backport to $BACKPORT_TARGET."
+                  exit 1
+                fi
+                continue
+              fi
             fi
             PRS="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$REF" --state all --limit 100 \
               --json number,state,headRefName,isCrossRepository \
@@ -156,7 +181,8 @@ jobs:
             while IFS=$'\t' read -r PR_NUMBER HEAD_REF; do
               [[ "${HEAD_REF:-}" == tmp-backport-pr-*-tao-"$PLATFORM_LINE"-* || "${HEAD_REF:-}" == tmp-backport-pr-*-tao-"$PLATFORM_LINE".* ]] || continue
               if [[ "$HEAD_REF" == */* ]]; then
-                [[ "$HEAD_REF" == */"$PLATFORM_REPO" ]] || continue
+                HEAD_PLATFORM="$(printf '%s' "${HEAD_REF#*/}" | tr '[:upper:]' '[:lower:]')"
+                [[ "$HEAD_PLATFORM" == "$PLATFORM_REPO" || "$HEAD_PLATFORM" == "$PLATFORM_REPO/"* ]] || continue
               elif [ "$PLATFORM_REPO" != "$DEFAULT_PLATFORM_REPO" ]; then
                 continue
               fi
@@ -177,7 +203,11 @@ jobs:
           PLATFORM_COMMIT="$(gh api "repos/$PLATFORM_REPO/commits/$PLATFORM_TAG" --jq .sha)"
           [[ "$PLATFORM_COMMIT" =~ ^[0-9a-f]{40}$ ]]
 
-          PACKAGE="$(jq -er '.name | select(type == "string" and length > 0)' "$TAO_EXTENSION_PATH/composer.json")"
+          PACKAGE="$(jq -er '.name | select(type == "string")' "${TAO_EXTENSION_PATH:-.}/composer.json")"
+          if ! [[ "$PACKAGE" =~ ^[a-z0-9_.-]+/[a-z0-9_.-]+$ ]] || ! git check-ref-format "refs/heads/package/$PACKAGE"; then
+            echo "::error::Invalid Composer package name in ${TAO_EXTENSION_PATH:-.}/composer.json."
+            exit 1
+          fi
           LOCK="$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$PLATFORM_REPO/contents/composer.lock?ref=$PLATFORM_COMMIT")"
           ENTRY="$(jq -c --arg pkg "$PACKAGE" '.packages[] | select(.name == $pkg)' <<< "$LOCK")"
           if [ -z "$ENTRY" ]; then
@@ -203,7 +233,7 @@ jobs:
           TAG_LINES="$(git for-each-ref --sort=-version:refname \
             --format='%(refname:strip=2)%09%(objecttype)%09%(trailers:key=TAO-Backport-Line,valueonly,separator=%2C)' refs/tags)"
           while IFS=$'\t' read -r TAG OBJECT_TYPE TAG_LINE; do
-            [[ "$OBJECT_TYPE" == tag && "$TAG_LINE" == "$PLATFORM_LINE_ID" ]] || continue
+            [ "$OBJECT_TYPE" = tag ] && matches_platform_line "$TAG_LINE" || continue
             if git merge-base --is-ancestor "refs/tags/$TAG" "refs/tags/$BASE_TAG"; then
               continue
             fi
@@ -213,6 +243,10 @@ jobs:
               exit 1
             fi
             (( 10#$FOURTH > 10#${LOCKED_FOURTH:-0} )) || continue
+            if ! is_published "$TAG"; then
+              echo "::error::Backport $TAG must publish a GitHub Release before the next backport to $BACKPORT_TARGET."
+              exit 1
+            fi
             PARENT_REF="$TAG"
             break
           done <<< "$TAG_LINES"
@@ -221,6 +255,7 @@ jobs:
             echo "PLATFORM_TAG=$PLATFORM_TAG"
             echo "PLATFORM_COMMIT=$PLATFORM_COMMIT"
             echo "PLATFORM_REPO=$PLATFORM_REPO"
+            echo "PLATFORM_PACKAGE=$PACKAGE"
             echo "BASE_TAG=$BASE_TAG"
             echo "PARENT_REF=$PARENT_REF"
             echo "VERSION_ANCHOR=$ANCHOR"
@@ -390,8 +425,6 @@ jobs:
           GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
           REPO_TOKEN: ${{ github.token }}
           SOURCE_PR_NUMBER: ${{ inputs.SOURCE_PR_NUMBER }}
-          REPO_OWNER: ${{ github.repository_owner }}
-          REPO_NAME: ${{ github.event.repository.name }}
           BOT_USER_NAME: ${{ inputs.BOT_USER_NAME }}
           BOT_USER_EMAIL: ${{ inputs.BOT_USER_EMAIL }}
         run: |
@@ -414,14 +447,14 @@ jobs:
           TMP_BRANCH="tmp-backport-pr-${SOURCE_PR_NUMBER}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           if [ -n "${PLATFORM_TAG:-}" ]; then
             # The merge event carries this ref even when GitHub deletes the head branch.
-            TMP_BRANCH="tmp-backport-pr-${SOURCE_PR_NUMBER}-tao-${PLATFORM_TAG}-${PLATFORM_COMMIT}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/${PLATFORM_REPO}"
+            TMP_BRANCH="tmp-backport-pr-${SOURCE_PR_NUMBER}-tao-${PLATFORM_TAG}-${PLATFORM_COMMIT}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/${PLATFORM_REPO}/${PLATFORM_PACKAGE}"
           fi
           echo "TMP_BRANCH=${TMP_BRANCH}" >> "$GITHUB_ENV"
 
           find_existing_backport_pr() {
             gh pr list --repo "${{ github.repository }}" --base "$BACKPORT_BRANCH" --state open \
-              --json number,headRefName,headRepositoryOwner,headRepository \
-              --jq "map(select(.headRefName | startswith(\"tmp-backport-pr-${SOURCE_PR_NUMBER}-\")) | select(.headRepositoryOwner.login == \"${REPO_OWNER}\" and .headRepository.name == \"${REPO_NAME}\")) | .[0].number // empty"
+              --json number,headRefName,isCrossRepository \
+              --jq "map(select(.isCrossRepository == false and (.headRefName | test(\"^tmp-backport-pr-${SOURCE_PR_NUMBER}-[0-9]+-[0-9]+$\")))) | .[0].number // empty"
           }
 
           START_REF="refs/tags/${PARENT_REF}"
@@ -488,10 +521,11 @@ jobs:
             fi
           fi
 
-          # GitHub validates the merged branch's workflow files on push.
+          # Refresh the caller only when the push can fall back to a token with workflow-file access.
           CALLER_WORKFLOW="${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY/"}"
           CALLER_WORKFLOW="${CALLER_WORKFLOW%@*}"
           if [ "$GITHUB_EVENT_NAME" = "issue_comment" ] \
+            && [ "$GH_TOKEN" != "$REPO_TOKEN" ] \
             && [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/"* \
                   && "$CALLER_WORKFLOW" =~ ^\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$ ]] \
             && git grep -Eq '^[[:space:]]*startsWith\(trim\(github\.event\.comment\.body\)' HEAD -- "$CALLER_WORKFLOW" \
@@ -574,12 +608,18 @@ jobs:
         run: |
           set -euo pipefail
 
+          if [ -n "${PLATFORM_TAG:-}" ]; then
+            GUIDANCE="No version was reserved. The monthly workflow cannot publish a manually resolved branch. Adapt the changes to apply cleanly to \`$PARENT_REF\` and request a backport from a merged PR containing those changes."
+          else
+            GUIDANCE="Please resolve the conflicts manually starting from \`$PARENT_REF\`."
+          fi
+
           BODY="$(cat <<EOF
           :warning: **Automatic backport failed**
 
           The backport request for release line \`${BASE_TAG}\` could not be applied automatically (cherry-pick conflict).
 
-          Please resolve the conflicts manually starting from \`${PARENT_REF}\`.
+          $GUIDANCE
 
           Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           EOF
@@ -596,16 +636,13 @@ jobs:
           GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
           REPO_TOKEN: ${{ github.token }}
           SOURCE_PR_NUMBER: ${{ inputs.SOURCE_PR_NUMBER }}
-          REPO_OWNER: ${{ github.repository_owner }}
-          REPO_NAME: ${{ github.event.repository.name }}
         run: |
           set -euo pipefail
 
           EXISTING="${{ steps.cherry_pick.outputs.existing_pr_number }}"
           if [ -z "$EXISTING" ]; then
-            EXISTING=$(gh pr list --repo "${{ github.repository }}" --base "$BACKPORT_BRANCH" --state open \
-              --json number,headRefName,headRepositoryOwner,headRepository \
-              --jq "map(select(.headRefName | startswith(\"tmp-backport-pr-${SOURCE_PR_NUMBER}-\")) | select(.headRepositoryOwner.login == \"${REPO_OWNER}\" and .headRepository.name == \"${REPO_NAME}\")) | .[0].number // empty")
+            EXISTING="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$TMP_BRANCH" --base "$BACKPORT_BRANCH" --state open \
+              --json number,isCrossRepository --jq 'map(select(.isCrossRepository == false)) | .[0].number // empty')"
           fi
           if [ -n "$EXISTING" ]; then
             echo "Open backport PR already exists: #${EXISTING}"

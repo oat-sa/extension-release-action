@@ -69,7 +69,11 @@ on:
         type: boolean
         default: false
       TAO_BACKPORT_HEAD:
-        description: 'Head ref of a merged monthly backport PR, carrying the exact TAO release and commit.'
+        description: 'Head ref of a merged monthly backport PR, carrying the TAO snapshot and Composer package.'
+        type: string
+        default: ''
+      TAO_BACKPORT_MERGE_SHA:
+        description: 'Merge commit SHA of the monthly backport PR.'
         type: string
         default: ''
       BASE_TAG:
@@ -92,7 +96,7 @@ on:
         required: true
         type: string
       TAO_EXTENSION_PATH:
-        description: 'Optional path to the extension root relative to the repository root. When omitted, the workflow auto-detects manifest.php under TAO_ROOT_PATH or the repository root.'
+        description: 'Optional path to the extension root relative to the repository root. Monthly backports default to the repository root. Other releases auto-detect manifest.php.'
         required: false
         type: string
         default: ''
@@ -173,7 +177,7 @@ on:
         default: false
     secrets:
       SEMVER_GH_TOKEN:
-        description: 'GitHub token with permissions to create tags, releases, and PRs. If not provided, uses the default GITHUB_TOKEN.'
+        description: 'GitHub token with permissions to create tags, releases, and PRs and read any private TAO repositories needed for backports. If omitted, uses GITHUB_TOKEN.'
         required: false
       CI_NPM_READ_TOKEN:
         description: 'npm token with read access to private @oat-sa-private packages. Used by composer-npm-bridge and frontend npm ci. Pass via secrets: inherit (org secret CI_NPM_READ_TOKEN).'
@@ -186,8 +190,10 @@ on:
         required: false
 
 concurrency:
-  group: auto-release-tao-extension-${{ github.repository }}-${{ inputs.RELEASE_REF }}
+  # Publishing and backport version reservations share one queue per extension.
+  group: backport-from-pr-${{ github.repository }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   plan:
@@ -207,8 +213,12 @@ jobs:
       platform_tag: ${{ steps.backport_snapshot.outputs.platform_tag }}
       platform_commit: ${{ steps.backport_snapshot.outputs.platform_commit }}
       platform_repo: ${{ steps.backport_snapshot.outputs.platform_repo }}
+      platform_snapshot: ${{ steps.backport_snapshot.outputs.platform_snapshot }}
       platform_line: ${{ steps.backport_snapshot.outputs.platform_line }}
       source_pr: ${{ steps.backport_snapshot.outputs.source_pr }}
+      source_sha: ${{ steps.release_source.outputs.sha }}
+      backport_extension_path: ${{ steps.release_source.outputs.backport_extension_path }}
+      existing_tag_object: ${{ steps.new_version.outputs.existing_tag_object }}
 
     steps:
       - name: Validate backport inputs
@@ -245,6 +255,7 @@ jobs:
           TAO_COMMUNITY_REPOSITORY: ${{ vars.TAO_COMMUNITY_REPOSITORY }}
           TAO_CONSTRUCT_REPOSITORY: ${{ vars.TAO_CONSTRUCT_REPOSITORY }}
           GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
+          HAS_PLATFORM_TOKEN: ${{ secrets.SEMVER_GH_TOKEN != '' }}
         run: |
           set -euo pipefail
 
@@ -276,12 +287,21 @@ jobs:
 
           # Backport PRs opened before repo overrides used the standard platform for their visibility.
           PLATFORM_REPO="$DEFAULT_PLATFORM_REPO"
+          LEGACY_SNAPSHOT="$PLATFORM_TAG ($PLATFORM_COMMIT)"
           if [[ "$PR_HEAD" == */* ]]; then
-            PLATFORM_REPO="${PR_HEAD#*/}"
-            if ! [[ "$PLATFORM_REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] || [ "$PLATFORM_REPO" != "$CONFIGURED_REPO" ]; then
-              echo "::error::Backport PR records $PLATFORM_REPO, but the configured platform is $CONFIGURED_REPO."
+            SUFFIX="${PR_HEAD#*/}"
+            if ! [[ "$SUFFIX" =~ ^([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)(/([a-z0-9_.-]+/[a-z0-9_.-]+))?$ ]]; then
+              echo "::error::Invalid platform or Composer package in monthly backport head ref."
               exit 1
             fi
+            RECORD_REPO="${BASH_REMATCH[1]}"
+            PACKAGE="${BASH_REMATCH[3]}"
+            LEGACY_SNAPSHOT=""
+            if ! grep -Fxiq -- "$RECORD_REPO" <<< "$CONFIGURED_REPO"; then
+              echo "::error::Backport PR records $RECORD_REPO, but the configured platform is $CONFIGURED_REPO."
+              exit 1
+            fi
+            PLATFORM_REPO="$(printf '%s' "$RECORD_REPO" | tr '[:upper:]' '[:lower:]')"
           fi
 
           case "$REPO_VISIBILITY:$PLATFORM_TAG" in
@@ -298,11 +318,18 @@ jobs:
           if [ "$PLATFORM_REPO" != "$DEFAULT_PLATFORM_REPO" ]; then
             PLATFORM_LINE="$PLATFORM_REPO@$PLATFORM_LINE"
           fi
+          if [ "$HAS_PLATFORM_TOKEN" != true ] && ! gh api "repos/$PLATFORM_REPO" --silent; then
+            echo "::error::Cannot read $PLATFORM_REPO. For a private TAO platform, pass SEMVER_GH_TOKEN with Contents read access."
+            exit 1
+          fi
           {
             echo "platform_tag=$PLATFORM_TAG"
             echo "platform_commit=$PLATFORM_COMMIT"
             echo "platform_repo=$PLATFORM_REPO"
             echo "platform_line=$PLATFORM_LINE"
+            echo "platform_snapshot=$PLATFORM_REPO@$PLATFORM_TAG ($PLATFORM_COMMIT)"
+            echo "legacy_snapshot=$LEGACY_SNAPSHOT"
+            echo "package=${PACKAGE:-}"
             echo "source_pr=$SOURCE_PR"
           } >> "$GITHUB_OUTPUT"
 
@@ -313,17 +340,67 @@ jobs:
           ref: ${{ inputs.RELEASE_REF }}
           persist-credentials: false
 
-      - name: Verify backport checkout
-        if: inputs.BACKPORT
+      - name: Record release source
+        id: release_source
         env:
+          BACKPORT: ${{ inputs.BACKPORT }}
           RELEASE_REF: ${{ inputs.RELEASE_REF }}
+          MERGE_SHA: ${{ inputs.TAO_BACKPORT_MERGE_SHA }}
+          PLATFORM_SNAPSHOT: ${{ steps.backport_snapshot.outputs.platform_snapshot }}
+          PLATFORM_PACKAGE: ${{ steps.backport_snapshot.outputs.package }}
+          TAO_EXTENSION_PATH: ${{ inputs.TAO_EXTENSION_PATH }}
+          BOT_USER_EMAIL: ${{ inputs.BOT_USER_EMAIL }}
         run: |
-          CURRENT_BRANCH="$(git branch --show-current)"
+          set -euo pipefail
 
-          echo "Checked out branch: ${CURRENT_BRANCH}"
-          if [ "$CURRENT_BRANCH" != "$RELEASE_REF" ]; then
+          CURRENT_BRANCH="$(git branch --show-current)"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+
+          if [ "$BACKPORT" = true ] && [ "$CURRENT_BRANCH" != "$RELEASE_REF" ]; then
             echo "::error::Expected backport source branch '${RELEASE_REF}', but checked out '${CURRENT_BRANCH}'."
             exit 1
+          fi
+          [ -n "$PLATFORM_SNAPSHOT" ] || exit 0
+
+          if ! [[ "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::A monthly backport requires the merged PR commit SHA."
+            exit 1
+          fi
+
+          if ! EXTENSION_DIR="$(realpath -e -- "${TAO_EXTENSION_PATH:-.}")"; then
+            echo "::error::Cannot resolve the backport extension path ${TAO_EXTENSION_PATH:-.}."
+            exit 1
+          fi
+          REPO_ROOT="$(pwd -P)"
+          case "$EXTENSION_DIR/" in
+            "$REPO_ROOT/"*) ;;
+            *) echo "::error::The backported extension must be inside the checked out repository."; exit 1 ;;
+          esac
+          if ! PACKAGE="$(jq -er '.name | select(type == "string" and length > 0)' "$EXTENSION_DIR/composer.json")"; then
+            echo "::error::Cannot read the backported package name from $EXTENSION_DIR/composer.json."
+            exit 1
+          fi
+          if [ -n "$PLATFORM_PACKAGE" ] && [ "$PACKAGE" != "$PLATFORM_PACKAGE" ]; then
+            echo "::error::The backport reserved a version for $PLATFORM_PACKAGE but found $PACKAGE at ${TAO_EXTENSION_PATH:-.}. Set TAO_EXTENSION_PATH consistently in both callers."
+            exit 1
+          fi
+          EXTENSION_PATH="$(realpath --relative-to="$REPO_ROOT" "$EXTENSION_DIR")"
+          echo "backport_extension_path=$EXTENSION_PATH" >> "$GITHUB_OUTPUT"
+
+          if [ "$HEAD_SHA" != "$MERGE_SHA" ]; then
+            # A retry may resume after its generated assets have already been pushed.
+            ASSET_PREFIX=""
+            if [ "$EXTENSION_PATH" != . ]; then ASSET_PREFIX="$EXTENSION_PATH/"; fi
+            if [ "$(git rev-list --parents -n 1 HEAD)" != "$HEAD_SHA $MERGE_SHA" ] \
+              || [ "$(git log -1 --format=%ae)" != "$BOT_USER_EMAIL" ] \
+              || ! git log -1 --format=%B | grep -Fx "TAO-Backport-Assets: $MERGE_SHA $PLATFORM_SNAPSHOT" >/dev/null \
+              || ! git diff --quiet "$MERGE_SHA" "$HEAD_SHA" -- . \
+                ":(exclude,literal)${ASSET_PREFIX}views" ":(exclude,literal)${ASSET_PREFIX}loader" ":(exclude,literal)${ASSET_PREFIX}locales"; then
+              echo "::error::$RELEASE_REF no longer points to merge commit $MERGE_SHA or its generated asset commit."
+              exit 1
+            fi
+            echo "assets_committed=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Get latest tag
@@ -555,7 +632,11 @@ jobs:
           BASE_TAG: ${{ inputs.BASE_TAG }}
           BACKPORT: ${{ inputs.BACKPORT }}
           RELEASE_VERSION: ${{ inputs.RELEASE_VERSION }}
+          RELEASE_REF: ${{ inputs.RELEASE_REF }}
           PLATFORM_LINE: ${{ steps.backport_snapshot.outputs.platform_line }}
+          PLATFORM_REPO: ${{ steps.backport_snapshot.outputs.platform_repo }}
+          PLATFORM_SNAPSHOT: ${{ steps.backport_snapshot.outputs.platform_snapshot }}
+          LEGACY_SNAPSHOT: ${{ steps.backport_snapshot.outputs.legacy_snapshot }}
           SOURCE_PR: ${{ steps.backport_snapshot.outputs.source_pr }}
         run: |
           LATEST_TAG="${{ env.LATEST_TAG }}"
@@ -577,6 +658,12 @@ jobs:
             fi
 
             echo "Using manual release version: $NEW_TAG"
+            RESERVED_REF="backport/${NEW_TAG#"$VERSION_PREFIX"}"
+            if git show-ref --verify --quiet "refs/remotes/origin/$RESERVED_REF" \
+                && { [ "$BACKPORT" != true ] || [ "$RELEASE_REF" != "$RESERVED_REF" ]; }; then
+              echo "::error::$NEW_TAG is reserved by $RESERVED_REF. Choose a different release version."
+              exit 1
+            fi
           else
           VERSION_WITHOUT_PREFIX="${LATEST_TAG#$VERSION_PREFIX}"
           VERSION_PARTS=(${VERSION_WITHOUT_PREFIX//./ })
@@ -607,13 +694,20 @@ jobs:
           if git rev-parse -q --verify "refs/tags/$NEW_TAG" >/dev/null; then
             if [ -n "$PLATFORM_LINE" ]; then
               ANNOTATION="$(git for-each-ref --format='%(contents)' "refs/tags/$NEW_TAG")"
+              TAG_LINE="$(git for-each-ref --format='%(trailers:key=TAO-Backport-Line,valueonly,separator=%2C)' "refs/tags/$NEW_TAG")"
+              TAG_LINE="$(printf '%s' "$TAG_LINE" | tr '[:upper:]' '[:lower:]')"
+              if [[ "$PLATFORM_LINE" != *@* ]]; then
+                TAG_LINE="${TAG_LINE#"$PLATFORM_REPO@"}"
+              fi
               if [ "$(git rev-parse "refs/tags/$NEW_TAG^{commit}")" != "$(git rev-parse HEAD)" ] \
-                || ! grep -Fxq "TAO-Backport-Line: $PLATFORM_LINE" <<< "$ANNOTATION" \
-                || ! grep -Fxq "TAO-Backport-Source: $SOURCE_PR" <<< "$ANNOTATION"; then
+                || [ "$TAG_LINE" != "$PLATFORM_LINE" ] \
+                || ! grep -Fxq "TAO-Backport-Source: $SOURCE_PR" <<< "$ANNOTATION" \
+                || { ! grep -Fxiq "TAO-Backport-Snapshot: $PLATFORM_SNAPSHOT" <<< "$ANNOTATION" \
+                     && { [ -z "$LEGACY_SNAPSHOT" ] || ! grep -Fxq "TAO-Backport-Snapshot: $LEGACY_SNAPSHOT" <<< "$ANNOTATION"; }; }; then
                 echo "::error::Reserved tag $NEW_TAG already belongs to another release."
                 exit 1
               fi
-              echo "reuse_existing_tag=true" >> "$GITHUB_OUTPUT"
+              echo "existing_tag_object=$(git rev-parse "refs/tags/$NEW_TAG")" >> "$GITHUB_OUTPUT"
             elif [ -n "$RELEASE_VERSION" ]; then
               echo "::error::Manual release version '$NEW_TAG' already exists."
               exit 1
@@ -643,7 +737,7 @@ jobs:
 
       - name: Detect frontend changes
         id: detect_fe_changes
-        if: env.SKIP_RELEASE != 'true' && steps.new_version.outputs.reuse_existing_tag != 'true'
+        if: env.SKIP_RELEASE != 'true' && steps.new_version.outputs.existing_tag_object == '' && steps.release_source.outputs.assets_committed != 'true'
         env:
           TAO_FE_FILE_PATTERNS: ${{ inputs.TAO_FE_FILE_PATTERNS }}
           TAO_BUILD_FE: ${{ inputs.TAO_BUILD_FE }}
@@ -704,12 +798,12 @@ jobs:
 
       - name: Detect locale changes
         id: detect_locale_changes
-        if: env.SKIP_RELEASE != 'true' && steps.new_version.outputs.reuse_existing_tag != 'true'
+        if: env.SKIP_RELEASE != 'true' && steps.new_version.outputs.existing_tag_object == '' && steps.release_source.outputs.assets_committed != 'true'
         env:
           TAO_LOCALE_FILE_PATTERNS: ${{ inputs.TAO_LOCALE_FILE_PATTERNS }}
           TAO_BUILD_LOCALE: ${{ inputs.TAO_BUILD_LOCALE }}
           TAO_EXTENSION_NAME: ${{ inputs.TAO_EXTENSION_NAME }}
-          TAO_EXTENSION_PATH: ${{ inputs.TAO_EXTENSION_PATH }}
+          TAO_EXTENSION_PATH: ${{ steps.release_source.outputs.backport_extension_path || inputs.TAO_EXTENSION_PATH }}
           TAO_ROOT_PATH: ${{ inputs.TAO_ROOT_PATH }}
         run: |
           NEEDS_LOCALE_COMPILE=false
@@ -875,6 +969,8 @@ jobs:
       PLATFORM_TAG: ${{ needs.plan.outputs.platform_tag }}
       PLATFORM_COMMIT: ${{ needs.plan.outputs.platform_commit }}
       PLATFORM_REPO: ${{ needs.plan.outputs.platform_repo }}
+      PLATFORM_SNAPSHOT: ${{ needs.plan.outputs.platform_snapshot }}
+      SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
 
     steps:
       - name: Checkout repository
@@ -883,6 +979,15 @@ jobs:
           fetch-depth: 0
           ref: ${{ inputs.RELEASE_REF }}
           persist-credentials: false
+
+      - name: Verify the planned release source
+        run: |
+          set -euo pipefail
+
+          if [ "$(git rev-parse HEAD)" != "$SOURCE_SHA" ]; then
+            echo "::error::Release source changed after planning. Expected $SOURCE_SHA. Re-run all jobs to validate the release source again."
+            exit 1
+          fi
 
       - name: Download release plan artifact
         uses: actions/download-artifact@v8
@@ -914,6 +1019,7 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.CI_NPM_READ_TOKEN }}
           TAO_ROOT_PATH: ${{ inputs.TAO_ROOT_PATH }}
           TAO_EXTENSION_PATH: ${{ inputs.TAO_EXTENSION_PATH }}
+          BACKPORT_EXTENSION_PATH: ${{ needs.plan.outputs.backport_extension_path }}
           TAO_EXTENSION_NAME: ${{ inputs.TAO_EXTENSION_NAME }}
           VERSION_PREFIX: ${{ inputs.VERSION_PREFIX }}
           TAO_COMPOSER_INSTALL_COMMAND: ${{ inputs.TAO_COMPOSER_INSTALL_COMMAND }}
@@ -933,7 +1039,7 @@ jobs:
             *) TAO_ROOT_DIR="$REPO_ROOT/${TAO_ROOT_PATH#./}" ;;
           esac
 
-          if [ ! -d "$TAO_ROOT_DIR" ]; then
+          if [ -z "$PLATFORM_TAG" ] && [ ! -d "$TAO_ROOT_DIR" ]; then
             echo "::error::Resolved TAO_ROOT_PATH does not exist: $TAO_ROOT_DIR"
             exit 1
           fi
@@ -986,22 +1092,8 @@ jobs:
           }
 
           install_backport_dependencies() {
-            local source="$TAO_ROOT_DIR"
-            if [ -n "$TAO_EXTENSION_PATH" ]; then
-              case "$TAO_EXTENSION_PATH" in
-                /*) source="$TAO_EXTENSION_PATH" ;;
-                *) source="$REPO_ROOT/${TAO_EXTENSION_PATH#./}" ;;
-              esac
-            elif [ ! -f "$source/manifest.php" ] && [ -f "$REPO_ROOT/manifest.php" ]; then
-              source="$REPO_ROOT"
-            fi
-            source="$(realpath "$source")"
-            case "$source/" in
-              "$REPO_ROOT/"*) ;;
-              *) echo "::error::The backported extension must be inside the checked out repository."; exit 1 ;;
-            esac
-
-            local package version file before after
+            local source package version file before after
+            source="$(realpath "$REPO_ROOT/$BACKPORT_EXTENSION_PATH")"
             package="$(jq -er '.name | select(type == "string" and length > 0)' "$source/composer.json")"
             version="${NEW_TAG#"$VERSION_PREFIX"}"
 
@@ -1193,6 +1285,16 @@ jobs:
           if [ -n "$PLATFORM_TAG" ]; then
             install_backport_dependencies
             prepare_tao_workspace
+            # Record what Composer installed before the build. Its path mirror
+            # may omit tracked files marked export-ignore.
+            (
+              cd "$TAO_ROOT_DIR/$TAO_EXTENSION_NAME"
+              for dir in views loader locales; do
+                [ -d "$dir" ] || continue
+                find "$dir" \( -name node_modules -o -name .sass-cache -o -name package-lock.json \) -prune \
+                  -o \( -type f -o -type l \) -print0
+              done
+            ) > "$RUNNER_TEMP/tao-backport-assets"
             exit 0
           fi
 
@@ -1687,6 +1789,7 @@ jobs:
           done < "$LOCALES_FILE"
 
       - name: Commit generated release assets
+        id: commit_generated_assets
         if: needs.plan.outputs.needs_fe_build == 'true' || needs.plan.outputs.needs_locale_compile == 'true'
         env:
           GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
@@ -1699,6 +1802,7 @@ jobs:
           BOT_USER_EMAIL: ${{ inputs.BOT_USER_EMAIL }}
           BACKPORT: ${{ inputs.BACKPORT }}
           RELEASE_REF: ${{ inputs.RELEASE_REF }}
+          MERGE_SHA: ${{ inputs.TAO_BACKPORT_MERGE_SHA }}
         run: |
           set -euo pipefail
 
@@ -1718,6 +1822,13 @@ jobs:
             ASSET_DIRS=()
             if [ "$NEEDS_FE_BUILD" = true ]; then ASSET_DIRS+=(views loader); fi
             if [ "$NEEDS_LOCALE_COMPILE" = true ]; then ASSET_DIRS+=(locales); fi
+            while IFS= read -r -d '' ASSET_PATH; do
+              [[ " ${ASSET_DIRS[*]} " == *" ${ASSET_PATH%%/*} "* ]] || continue
+              if [ ! -e "$EXTENSION_DIR/$ASSET_PATH" ] && [ ! -L "$EXTENSION_DIR/$ASSET_PATH" ] \
+                && { [ -f "$PHYSICAL_EXTENSION_DIR/$ASSET_PATH" ] || [ -L "$PHYSICAL_EXTENSION_DIR/$ASSET_PATH" ]; }; then
+                rm -- "$PHYSICAL_EXTENSION_DIR/$ASSET_PATH"
+              fi
+            done < "$RUNNER_TEMP/tao-backport-assets"
             for ASSET_DIR in "${ASSET_DIRS[@]}"; do
               [ -d "$EXTENSION_DIR/$ASSET_DIR" ] || continue
               EXCLUDES=(--exclude=node_modules --exclude=.sass-cache --exclude=package-lock.json)
@@ -1725,7 +1836,7 @@ jobs:
                 EXCLUDES+=(--exclude=/js/loader)
               fi
               mkdir -p "$PHYSICAL_EXTENSION_DIR/$ASSET_DIR"
-              rsync -a --delete "${EXCLUDES[@]}" "$EXTENSION_DIR/$ASSET_DIR/" "$PHYSICAL_EXTENSION_DIR/$ASSET_DIR/"
+              rsync -a "${EXCLUDES[@]}" "$EXTENSION_DIR/$ASSET_DIR/" "$PHYSICAL_EXTENSION_DIR/$ASSET_DIR/"
             done
           fi
 
@@ -1841,11 +1952,16 @@ jobs:
             exit 0
           fi
 
-          git commit -m "$COMMIT_MESSAGE"
+          if [ -n "$PLATFORM_TAG" ]; then
+            git commit -m "$COMMIT_MESSAGE" -m "TAO-Backport-Assets: $MERGE_SHA $PLATFORM_SNAPSHOT"
+          else
+            git commit -m "$COMMIT_MESSAGE"
+          fi
 
           if [ "$BACKPORT" = "true" ]; then
             echo "Pushing generated assets to backport branch ${RELEASE_REF}."
             git push origin "HEAD:${RELEASE_REF}"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -1957,6 +2073,8 @@ jobs:
           BOT_USER_EMAIL: ${{ inputs.BOT_USER_EMAIL }}
           PLATFORM_LINE: ${{ needs.plan.outputs.platform_line }}
           SOURCE_PR: ${{ needs.plan.outputs.source_pr }}
+          GENERATED_ASSETS_SHA: ${{ steps.commit_generated_assets.outputs.sha }}
+          EXISTING_TAG_OBJECT: ${{ needs.plan.outputs.existing_tag_object }}
         run: |
           set -euo pipefail
 
@@ -1966,8 +2084,9 @@ jobs:
           git fetch origin "$RELEASE_REF"
           git checkout "$RELEASE_REF"
           if [ -n "$PLATFORM_LINE" ]; then
-            if [ "$(git rev-parse HEAD)" != "$(git rev-parse FETCH_HEAD)" ]; then
-              echo "::error::$RELEASE_REF changed during the build. Rerun the release for the new tip."
+            EXPECTED_SHA="${GENERATED_ASSETS_SHA:-$SOURCE_SHA}"
+            if [ "$(git rev-parse HEAD)" != "$EXPECTED_SHA" ] || [ "$(git rev-parse FETCH_HEAD)" != "$EXPECTED_SHA" ]; then
+              echo "::error::$RELEASE_REF changed during the build. Expected $EXPECTED_SHA."
               exit 1
             fi
           else
@@ -1975,6 +2094,15 @@ jobs:
           fi
 
           RELEASE_COMMIT="$(git rev-parse HEAD)"
+          if [ -n "$PLATFORM_LINE" ]; then
+            # Planning validated the snapshot and commit. Require that exact tag
+            # object to remain in place so neither the annotation nor target can drift.
+            REMOTE_TAG="$(git ls-remote --refs origin "refs/tags/$NEW_TAG" | cut -f1)"
+            if [ "$REMOTE_TAG" != "$EXISTING_TAG_OBJECT" ]; then
+              echo "::error::Tag $NEW_TAG changed after planning. Re-run all jobs to validate it again."
+              exit 1
+            fi
+          fi
           git fetch origin "refs/tags/${NEW_TAG}:refs/tags/${NEW_TAG}" 2>/dev/null || true
 
           if git rev-parse -q --verify "refs/tags/${NEW_TAG}" >/dev/null; then
@@ -1983,29 +2111,25 @@ jobs:
               echo "::error::Tag ${NEW_TAG} already exists on ${EXISTING_TAG_COMMIT}, but this release targets ${RELEASE_COMMIT}."
               exit 1
             fi
-            if [ -n "$PLATFORM_LINE" ]; then
-              ANNOTATION="$(git for-each-ref --format='%(contents)' "refs/tags/$NEW_TAG")"
-              if ! grep -Fxq "TAO-Backport-Line: $PLATFORM_LINE" <<< "$ANNOTATION" \
-                || ! grep -Fxq "TAO-Backport-Source: $SOURCE_PR" <<< "$ANNOTATION"; then
-                echo "::error::Tag $NEW_TAG already exists without the expected TAO backport metadata."
-                exit 1
-              fi
-            fi
             echo "Tag ${NEW_TAG} already exists on the intended commit. Skipping tag creation."
           else
             TAG_MESSAGE="Backport release $NEW_TAG"
             if [ -n "$PLATFORM_LINE" ]; then
-              printf -v TAG_MESSAGE '%s\n\nTAO-Backport-Line: %s\nTAO-Backport-Source: %s\nTAO-Backport-Snapshot: %s@%s (%s)' \
-                "$TAG_MESSAGE" "$PLATFORM_LINE" "$SOURCE_PR" "$PLATFORM_REPO" "$PLATFORM_TAG" "$PLATFORM_COMMIT"
+              printf -v TAG_MESSAGE '%s\n\nTAO-Backport-Line: %s\nTAO-Backport-Source: %s\nTAO-Backport-Snapshot: %s' \
+                "$TAG_MESSAGE" "$PLATFORM_LINE" "$SOURCE_PR" "$PLATFORM_SNAPSHOT"
             fi
             git tag -a "$NEW_TAG" -m "$TAG_MESSAGE"
             git push origin "${NEW_TAG}"
           fi
 
-          if gh release view "${NEW_TAG}" >/dev/null 2>&1; then
+          if IS_DRAFT="$(gh release view "${NEW_TAG}" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$IS_DRAFT" = true ]; then
+              echo "::error::GitHub Release ${NEW_TAG} is still a draft. Publish it to complete the backport."
+              exit 1
+            fi
             echo "GitHub release ${NEW_TAG} already exists. Skipping release creation."
           else
-            gh release create "${NEW_TAG}" --title "${NEW_TAG}" --notes-file /tmp/release_notes.md --latest=false
+            gh release create "${NEW_TAG}" --verify-tag --title "${NEW_TAG}" --notes-file /tmp/release_notes.md --latest=false
           fi
 
       - name: Upload release publish artifact
