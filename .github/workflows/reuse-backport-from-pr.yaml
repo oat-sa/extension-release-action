@@ -488,6 +488,20 @@ jobs:
             fi
           fi
 
+          # GitHub validates the merged branch's workflow files on push.
+          CALLER_WORKFLOW="${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY/"}"
+          CALLER_WORKFLOW="${CALLER_WORKFLOW%@*}"
+          if [ "$GITHUB_EVENT_NAME" = "issue_comment" ] \
+            && [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/"* \
+                  && "$CALLER_WORKFLOW" =~ ^\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$ ]] \
+            && git grep -Eq '^[[:space:]]*startsWith\(trim\(github\.event\.comment\.body\)' HEAD -- "$CALLER_WORKFLOW" \
+            && git diff --quiet "$START_REF" HEAD -- "$CALLER_WORKFLOW" \
+            && git cat-file -e "$GITHUB_WORKFLOW_SHA:$CALLER_WORKFLOW" \
+            && ! git diff --quiet "$GITHUB_WORKFLOW_SHA" HEAD -- "$CALLER_WORKFLOW"; then
+            git restore --source="$GITHUB_WORKFLOW_SHA" --staged --worktree -- "$CALLER_WORKFLOW"
+            git commit -m "ci: refresh backport caller from the default branch"
+          fi
+
           push_backport_branch "$TMP_BRANCH"
           echo "conflict=false" >> "$GITHUB_OUTPUT"
 
