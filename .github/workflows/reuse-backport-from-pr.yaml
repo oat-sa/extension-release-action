@@ -10,7 +10,7 @@
 #       uses: oat-sa/extension-release-action/.github/workflows/reuse-backport-from-pr.yaml@main
 #       with:
 #         SOURCE_PR_NUMBER: ${{ github.event.issue.number }}
-#         BASE_TAG: ${{ ... parse /backport v1.2.3 from comment ... }}
+#         BASE_TAG: ${{ ... parse /backport 2026-10 or /backport v1.2.3 from comment ... }}
 #       secrets: inherit
 #
 name: Backport pull request to release line (Reusable)
@@ -23,7 +23,7 @@ on:
         required: true
         type: number
       BASE_TAG:
-        description: 'Release line tag to backport onto (e.g. v1.2.3 from `/backport v1.2.3`).'
+        description: 'TAO release line (YYYY-MM) or extension tag (e.g. v1.2.3).'
         required: true
         type: string
       VERSION_PREFIX:
@@ -32,10 +32,14 @@ on:
         type: string
         default: 'v'
       RELEASE_VERSION:
-        description: 'Optional explicit next release tag/version. When empty, the next tag on the release line after BASE_TAG is computed automatically.'
+        description: 'Optional explicit version for an extension-tag backport. Monthly backports always allocate their version.'
         required: false
         type: string
         default: ''
+      TAO_EXTENSION_PATH:
+        description: 'Directory containing the extension composer.json for monthly backports.'
+        type: string
+        default: '.'
       BOT_USER_NAME:
         description: 'Git bot user name for commits.'
         required: false
@@ -52,8 +56,9 @@ on:
         required: false
 
 concurrency:
-  group: backport-from-pr-${{ github.repository }}-${{ inputs.SOURCE_PR_NUMBER }}-${{ inputs.BASE_TAG }}
+  group: backport-from-pr-${{ github.repository }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   backport:
@@ -64,9 +69,9 @@ jobs:
       pull-requests: write
 
     outputs:
-      release_version: ${{ steps.plan.outputs.release_version }}
-      backport_branch: ${{ steps.plan.outputs.backport_branch }}
-      backport_pr_number: ${{ steps.open_pr.outputs.backport_pr_number || steps.cherry_pick.outputs.existing_pr_number }}
+      release_version: ${{ steps.reserve.outputs.release_version || steps.monthly.outputs.release_version || steps.plan.outputs.release_version }}
+      backport_branch: ${{ steps.reserve.outputs.backport_branch || steps.monthly.outputs.backport_branch || steps.plan.outputs.backport_branch }}
+      backport_pr_number: ${{ steps.monthly.outputs.existing_pr_number || steps.open_pr.outputs.backport_pr_number || steps.cherry_pick.outputs.existing_pr_number }}
 
     steps:
       - name: Checkout repository
@@ -75,8 +80,123 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Resolve TAO release and extension baseline
+        id: monthly
+        env:
+          BACKPORT_TARGET: ${{ inputs.BASE_TAG }}
+          VERSION_PREFIX: ${{ inputs.VERSION_PREFIX }}
+          RELEASE_VERSION_INPUT: ${{ inputs.RELEASE_VERSION }}
+          SOURCE_PR_NUMBER: ${{ inputs.SOURCE_PR_NUMBER }}
+          TAO_EXTENSION_PATH: ${{ inputs.TAO_EXTENSION_PATH }}
+          GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+
+          [[ "$BACKPORT_TARGET" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]] || exit 0
+          if [ -n "$RELEASE_VERSION_INPUT" ]; then
+            echo "::error::Monthly backports allocate RELEASE_VERSION automatically."
+            exit 1
+          fi
+
+          VISIBILITY="$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)"
+          MONTH="${BACKPORT_TARGET/-/.}"
+          case "$VISIBILITY" in
+            public) PLATFORM_REPO=oat-sa/tao-community; PLATFORM_LINE="$MONTH" ;;
+            private|internal) PLATFORM_REPO=oat-sa/tao-construct; PLATFORM_LINE="construct-$MONTH" ;;
+            *) echo "::error::Cannot determine the visibility of $GITHUB_REPOSITORY."; exit 1 ;;
+          esac
+
+          # An unreleased PR on this line must publish before a new PR can build on it.
+          for REF in $(git for-each-ref --format='%(refname:strip=3)' refs/remotes/origin/backport/); do
+            TAG="$VERSION_PREFIX${REF#backport/}"
+            if git show-ref --verify --quiet "refs/tags/$TAG"; then
+              ANNOTATION="$(git for-each-ref --format='%(contents)' "refs/tags/$TAG")"
+              grep -Fxq "TAO-Backport-Line: $PLATFORM_LINE" <<< "$ANNOTATION" || continue
+              grep -Fxq "TAO-Backport-Source: $SOURCE_PR_NUMBER" <<< "$ANNOTATION" || continue
+            fi
+            PRS="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$REF" --state all --limit 100 \
+              --json number,state,headRefName,isCrossRepository \
+              --jq '.[] | select(.isCrossRepository == false and .state != "CLOSED") | [.number,.headRefName] | @tsv')"
+            while IFS=$'\t' read -r PR_NUMBER HEAD_REF; do
+              [[ "${HEAD_REF:-}" == tmp-backport-pr-*-tao-"$PLATFORM_LINE"-* || "${HEAD_REF:-}" == tmp-backport-pr-*-tao-"$PLATFORM_LINE".* ]] || continue
+              if [[ "$HEAD_REF" == "tmp-backport-pr-$SOURCE_PR_NUMBER-"* ]]; then
+                echo "This backport already has PR #$PR_NUMBER."
+                {
+                  echo "existing_pr_number=$PR_NUMBER"
+                  echo "release_version=${REF#backport/}"
+                  echo "backport_branch=$REF"
+                } >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              echo "::error::Backport PR #$PR_NUMBER must publish before the next backport to $BACKPORT_TARGET. Retry after it publishes."
+              exit 1
+            done <<< "$PRS"
+          done
+
+          TAGS="$(gh api "repos/$PLATFORM_REPO/git/matching-refs/tags/$PLATFORM_LINE" --jq '.[] | .ref | ltrimstr("refs/tags/")')"
+          PLATFORM_TAG="$(awk -v line="$PLATFORM_LINE" '$0 == line || (index($0, line ".") == 1 && substr($0, length(line) + 2) ~ /^[1-9][0-9]*$/)' <<< "$TAGS" | sort -V | tail -n 1)"
+          if [ -z "$PLATFORM_TAG" ]; then
+            echo "::error::No TAO release found in $PLATFORM_REPO for $BACKPORT_TARGET."
+            exit 1
+          fi
+          PLATFORM_COMMIT="$(gh api "repos/$PLATFORM_REPO/commits/$PLATFORM_TAG" --jq .sha)"
+          [[ "$PLATFORM_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+
+          PACKAGE="$(jq -er '.name | select(type == "string" and length > 0)' "$TAO_EXTENSION_PATH/composer.json")"
+          LOCK="$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$PLATFORM_REPO/contents/composer.lock?ref=$PLATFORM_COMMIT")"
+          ENTRY="$(jq -c --arg pkg "$PACKAGE" '.packages[] | select(.name == $pkg)' <<< "$LOCK")"
+          if [ -z "$ENTRY" ]; then
+            echo "::error::$PACKAGE is missing from $PLATFORM_REPO@$PLATFORM_TAG composer.lock."
+            exit 1
+          fi
+          LOCKED_VERSION="$(jq -er '.version' <<< "$ENTRY")"
+          LOCKED_COMMIT="$(jq -er '.source.reference // .dist.reference' <<< "$ENTRY")"
+          BASE_TAG="$VERSION_PREFIX${LOCKED_VERSION#"$VERSION_PREFIX"}"
+          BASE_VERSION="${BASE_TAG#"$VERSION_PREFIX"}"
+          if ! [[ "$BASE_VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(\.[0-9]+)?(-patch[0-9]+)?$ ]]; then
+            echo "::error::Locked extension version $LOCKED_VERSION is not a supported release tag."
+            exit 1
+          fi
+          ANCHOR="${BASH_REMATCH[1]}"
+          LOCKED_FOURTH="${BASH_REMATCH[2]#.}"
+          if [ "$(git rev-parse --verify "refs/tags/$BASE_TAG^{commit}" 2>/dev/null || true)" != "$LOCKED_COMMIT" ]; then
+            echo "::error::Tag $BASE_TAG does not match the $PACKAGE commit in $PLATFORM_TAG composer.lock."
+            exit 1
+          fi
+
+          PARENT_REF="$BASE_TAG"
+          TAG_LINES="$(git for-each-ref --sort=-version:refname \
+            --format='%(refname:strip=2)%09%(objecttype)%09%(trailers:key=TAO-Backport-Line,valueonly,separator=%2C)' refs/tags)"
+          while IFS=$'\t' read -r TAG OBJECT_TYPE TAG_LINE; do
+            [[ "$OBJECT_TYPE" == tag && "$TAG_LINE" == "$PLATFORM_LINE" ]] || continue
+            if git merge-base --is-ancestor "refs/tags/$TAG" "refs/tags/$BASE_TAG"; then
+              continue
+            fi
+            FOURTH="${TAG#"$VERSION_PREFIX$ANCHOR."}"
+            if ! [[ "$FOURTH" =~ ^[0-9]+$ ]] || ! git merge-base --is-ancestor "refs/tags/$BASE_TAG" "refs/tags/$TAG"; then
+              echo "::error::Existing backport $TAG is outside the history of the platform's $BASE_TAG. Reconcile them before creating another backport."
+              exit 1
+            fi
+            (( 10#$FOURTH > 10#${LOCKED_FOURTH:-0} )) || continue
+            PARENT_REF="$TAG"
+            break
+          done <<< "$TAG_LINES"
+
+          {
+            echo "PLATFORM_TAG=$PLATFORM_TAG"
+            echo "PLATFORM_COMMIT=$PLATFORM_COMMIT"
+            echo "PLATFORM_LINE=$PLATFORM_LINE"
+            echo "PLATFORM_REPO=$PLATFORM_REPO"
+            echo "BASE_TAG=$BASE_TAG"
+            echo "PARENT_REF=$PARENT_REF"
+            echo "VERSION_ANCHOR=$ANCHOR"
+          } >> "$GITHUB_ENV"
+          echo "platform_tag=$PLATFORM_TAG" >> "$GITHUB_OUTPUT"
+          echo "Backporting $PACKAGE from $PARENT_REF (locked at $BASE_TAG in $PLATFORM_REPO@$PLATFORM_TAG)."
+
       - name: Plan backport branch and version
         id: plan
+        if: steps.monthly.outputs.platform_tag == '' && steps.monthly.outputs.existing_pr_number == ''
         env:
           VERSION_PREFIX: ${{ inputs.VERSION_PREFIX }}
           BASE_TAG_INPUT: ${{ inputs.BASE_TAG }}
@@ -231,6 +351,7 @@ jobs:
 
       - name: Cherry-pick pull request commits
         id: cherry_pick
+        if: steps.monthly.outputs.existing_pr_number == ''
         env:
           GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
           SOURCE_PR_NUMBER: ${{ inputs.SOURCE_PR_NUMBER }}
@@ -246,6 +367,10 @@ jobs:
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
 
           TMP_BRANCH="tmp-backport-pr-${SOURCE_PR_NUMBER}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [ -n "${PLATFORM_TAG:-}" ]; then
+            # The merge event carries this ref even when GitHub deletes the head branch.
+            TMP_BRANCH="tmp-backport-pr-${SOURCE_PR_NUMBER}-tao-${PLATFORM_TAG}-${PLATFORM_COMMIT}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          fi
           echo "TMP_BRANCH=${TMP_BRANCH}" >> "$GITHUB_ENV"
 
           find_existing_backport_pr() {
@@ -254,22 +379,32 @@ jobs:
               --jq "map(select(.headRefName | startswith(\"tmp-backport-pr-${SOURCE_PR_NUMBER}-\")) | select(.headRepositoryOwner.login == \"${REPO_OWNER}\" and .headRepository.name == \"${REPO_NAME}\")) | .[0].number // empty"
           }
 
-          EXISTING="$(find_existing_backport_pr)"
-          if [ -n "$EXISTING" ]; then
-            echo "Open backport PR already exists for #${SOURCE_PR_NUMBER} -> ${BACKPORT_BRANCH}: #${EXISTING}"
-            echo "existing_pr_number=${EXISTING}" >> "$GITHUB_OUTPUT"
-            echo "conflict=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          git fetch origin "$BACKPORT_BRANCH" 2>/dev/null || true
           START_REF="refs/tags/${PARENT_REF}"
-          if git rev-parse -q --verify "refs/remotes/origin/${BACKPORT_BRANCH}" >/dev/null; then
-            START_REF="refs/remotes/origin/${BACKPORT_BRANCH}"
+          if [ -n "${PLATFORM_TAG:-}" ]; then
+            git fetch --no-tags origin "refs/pull/$SOURCE_PR_NUMBER/head"
           else
-            git fetch origin "refs/tags/${PARENT_REF}:refs/tags/${PARENT_REF}"
-            git checkout -B "$BACKPORT_BRANCH" "refs/tags/${PARENT_REF}"
-            git push origin "$BACKPORT_BRANCH"
+            EXISTING="$(find_existing_backport_pr)"
+            if [ -n "$EXISTING" ]; then
+              echo "Open backport PR already exists for #${SOURCE_PR_NUMBER} -> ${BACKPORT_BRANCH}: #${EXISTING}"
+              echo "existing_pr_number=${EXISTING}" >> "$GITHUB_OUTPUT"
+              echo "conflict=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            git fetch origin "$BACKPORT_BRANCH" 2>/dev/null || true
+            if git rev-parse -q --verify "refs/remotes/origin/${BACKPORT_BRANCH}" >/dev/null; then
+              PR_HEADS="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BACKPORT_BRANCH" --state all \
+                --json headRefName,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .headRefName')"
+              if grep -Eq '^tmp-backport-pr-[0-9]+-tao-' <<< "$PR_HEADS"; then
+                echo "::error::$BACKPORT_BRANCH is reserved for a monthly backport. Use /backport YYYY-MM or specify another RELEASE_VERSION."
+                exit 1
+              fi
+              START_REF="refs/remotes/origin/${BACKPORT_BRANCH}"
+            else
+              git fetch origin "refs/tags/${PARENT_REF}:refs/tags/${PARENT_REF}"
+              git checkout -B "$BACKPORT_BRANCH" "refs/tags/${PARENT_REF}"
+              git push origin "$BACKPORT_BRANCH"
+            fi
           fi
 
           git checkout -B "$TMP_BRANCH" "$START_REF"
@@ -298,17 +433,65 @@ jobs:
             exit 0
           fi
 
-          EXISTING="$(find_existing_backport_pr)"
-          if [ -n "$EXISTING" ]; then
-            echo "Open backport PR already exists for #${SOURCE_PR_NUMBER} -> ${BACKPORT_BRANCH}: #${EXISTING}"
-            echo "existing_pr_number=${EXISTING}" >> "$GITHUB_OUTPUT"
-            echo "conflict=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [ -z "${PLATFORM_TAG:-}" ]; then
+            EXISTING="$(find_existing_backport_pr)"
+            if [ -n "$EXISTING" ]; then
+              echo "Open backport PR already exists for #${SOURCE_PR_NUMBER} -> ${BACKPORT_BRANCH}: #${EXISTING}"
+              echo "existing_pr_number=${EXISTING}" >> "$GITHUB_OUTPUT"
+              echo "conflict=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
 
           git push origin --delete "$TMP_BRANCH" 2>/dev/null || true
           git push origin "$TMP_BRANCH"
           echo "conflict=false" >> "$GITHUB_OUTPUT"
+
+      - name: Reserve the next four-part extension version
+        id: reserve
+        if: steps.monthly.outputs.platform_tag != '' && steps.cherry_pick.outputs.conflict == 'false'
+        env:
+          VERSION_PREFIX: ${{ inputs.VERSION_PREFIX }}
+          GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+
+          PARENT_COMMIT="$(git rev-parse "refs/tags/$PARENT_REF^{commit}")"
+          PARENT_VERSION="${PARENT_REF#"$VERSION_PREFIX"}"
+          CORE="${PARENT_VERSION%-patch*}"
+          FOURTH="${CORE#"$VERSION_ANCHOR"}"
+          FOURTH="${FOURTH#.}"
+          RELEASES="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+          HEADS="$(git ls-remote --refs --heads origin 'refs/heads/backport/*' | cut -f2)"
+          TAGS="$(git ls-remote --refs --tags origin "refs/tags/$VERSION_PREFIX$VERSION_ANCHOR.*" | cut -f2)"
+
+          for ((N = 10#${FOURTH:-0} + 1; ; N++)); do
+            VERSION="$VERSION_ANCHOR.$N"
+            TAG="$VERSION_PREFIX$VERSION"
+            BRANCH="backport/$VERSION"
+            grep -Fxq "$TAG" <<< "$RELEASES" && continue
+            grep -Fxq "refs/tags/$TAG" <<< "$TAGS" && continue
+            grep -Fxq "refs/heads/$BRANCH" <<< "$HEADS" && continue
+
+            if RESULT="$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f ref="refs/heads/$BRANCH" -f sha="$PARENT_COMMIT" 2>&1)"; then
+              break
+            fi
+            if ! git ls-remote --exit-code origin "refs/heads/$BRANCH" >/dev/null; then
+              echo "::error::Failed to reserve $BRANCH. $RESULT"
+              exit 1
+            fi
+          done
+
+          {
+            echo "NEW_TAG=$TAG"
+            echo "BACKPORT_BRANCH=$BRANCH"
+          } >> "$GITHUB_ENV"
+          {
+            echo "release_version=$VERSION"
+            echo "backport_branch=$BRANCH"
+          } >> "$GITHUB_OUTPUT"
+          echo "Reserved $BRANCH at $PARENT_REF for $TAG."
 
       - name: Comment on source pull request when cherry-pick fails
         if: steps.cherry_pick.outputs.conflict == 'true'
@@ -323,7 +506,7 @@ jobs:
 
           The backport request for release line \`${BASE_TAG}\` could not be applied automatically (cherry-pick conflict).
 
-          Please create the backport manually onto release line \`${BASE_TAG}\` (target version \`${NEW_TAG}\`).
+          Please resolve the conflicts manually starting from \`${PARENT_REF}\`.
 
           Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           EOF
@@ -335,7 +518,7 @@ jobs:
 
       - name: Open backport pull request
         id: open_pr
-        if: steps.cherry_pick.outputs.conflict != 'true'
+        if: steps.monthly.outputs.existing_pr_number == '' && steps.cherry_pick.outputs.conflict == 'false'
         env:
           GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
           SOURCE_PR_NUMBER: ${{ inputs.SOURCE_PR_NUMBER }}
@@ -357,6 +540,12 @@ jobs:
           fi
 
           SOURCE_TITLE=$(gh pr view "$SOURCE_PR_NUMBER" --json title --jq '.title')
+          PLATFORM_DETAILS=""
+          if [ -n "${PLATFORM_TAG:-}" ]; then
+            printf -v PLATFORM_DETAILS '%s\n%s' \
+              "- TAO snapshot: \`$PLATFORM_REPO@$PLATFORM_TAG ($PLATFORM_COMMIT)\`" \
+              "- Cherry-picked onto: \`$PARENT_REF\`"
+          fi
           BODY="$(cat <<EOF
           Automated backport of #${SOURCE_PR_NUMBER} onto \`${BASE_TAG}\`.
 
@@ -364,6 +553,7 @@ jobs:
           - Release line tag: \`${BASE_TAG}\`
           - Target release: \`${NEW_TAG}\`
           - Backport branch: \`${BACKPORT_BRANCH}\`
+          ${PLATFORM_DETAILS}
 
           Merge this pull request after validation to trigger the backport release workflow (\`BACKPORT=true\`).
 

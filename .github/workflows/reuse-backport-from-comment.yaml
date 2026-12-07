@@ -1,7 +1,8 @@
-# Reusable backport via `/backport <tag>` — same contract as oat-sa/backport-action:
+# Reusable backport via `/backport YYYY-MM` (TAO release line) or `/backport <extension-tag>`.
+# The extension tag command follows the contract of oat-sa/backport-action:
 # https://github.com/oat-sa/backport-action/blob/main/.github/workflows/backport-on-comment.yml
 #
-# Consumer stub (no `with:` — event context is forwarded automatically):
+# Consumer stub with default inputs:
 #
 #   name: Backport trigger
 #   on:
@@ -19,7 +20,14 @@ name: Backport from PR comment (Reusable)
 
 on:
   workflow_call:
-    inputs: {}
+    inputs:
+      VERSION_PREFIX:
+        type: string
+        default: 'v'
+      TAO_EXTENSION_PATH:
+        description: 'Optional directory containing the extension composer.json for monthly backports.'
+        type: string
+        default: '.'
 
 permissions:
   contents: write
@@ -54,7 +62,7 @@ jobs:
 
           BASE_TAG="$(printf '%s' "$COMMENT_BODY" | sed -n 's#^/backport[[:space:]]\+\([^[:space:]]\+\).*#\1#p')"
           if [ -z "$BASE_TAG" ]; then
-            skip "Comment is not a valid /backport <tag> command. Skipping."
+            skip "Comment is not a valid /backport YYYY-MM or /backport <extension-tag> command. Skipping."
           fi
 
           if ! PR_JSON="$(gh pr view "$SOURCE_PR_NUMBER" --repo "${{ github.repository }}" --json state,mergedAt 2>&1)"; then
@@ -86,4 +94,6 @@ jobs:
     with:
       SOURCE_PR_NUMBER: ${{ github.event.issue.number }}
       BASE_TAG: ${{ needs.gate.outputs.base_tag }}
+      VERSION_PREFIX: ${{ inputs.VERSION_PREFIX }}
+      TAO_EXTENSION_PATH: ${{ inputs.TAO_EXTENSION_PATH }}
     secrets: inherit

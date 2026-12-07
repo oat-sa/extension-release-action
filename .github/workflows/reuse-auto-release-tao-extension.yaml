@@ -68,6 +68,10 @@ on:
         required: false
         type: boolean
         default: false
+      TAO_BACKPORT_HEAD:
+        description: 'Head ref of a merged monthly backport PR, carrying the exact TAO release and commit.'
+        type: string
+        default: ''
       BASE_TAG:
         description: 'Optional tag baseline for backports on older release branches (e.g. v1.2.3, v1.2.3.4, or v1.2.3.4-patch1). When set without BACKPORT, bumps the 3rd segment (v1.2.3 -> v1.2.4).'
         required: false
@@ -200,6 +204,10 @@ jobs:
       needs_fe_build: ${{ steps.detect_fe_changes.outputs.NEEDS_FE_BUILD }}
       needs_locale_compile: ${{ steps.detect_locale_changes.outputs.NEEDS_LOCALE_COMPILE }}
       changed_locales: ${{ steps.detect_locale_changes.outputs.CHANGED_LOCALES }}
+      platform_tag: ${{ steps.backport_snapshot.outputs.platform_tag }}
+      platform_commit: ${{ steps.backport_snapshot.outputs.platform_commit }}
+      platform_line: ${{ steps.backport_snapshot.outputs.platform_line }}
+      source_pr: ${{ steps.backport_snapshot.outputs.source_pr }}
 
     steps:
       - name: Validate backport inputs
@@ -226,6 +234,41 @@ jobs:
             echo "::error::Pass RELEASE_REF from workflow_dispatch in the caller workflow (map release_ref input to RELEASE_REF)."
             exit 1
           fi
+
+      - name: Read the monthly backport snapshot
+        id: backport_snapshot
+        if: inputs.TAO_BACKPORT_HEAD != ''
+        env:
+          BACKPORT: ${{ inputs.BACKPORT }}
+          PR_HEAD: ${{ inputs.TAO_BACKPORT_HEAD }}
+          GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+
+          if [ "$BACKPORT" != true ] || ! [[ "$PR_HEAD" =~ ^tmp-backport-pr-([0-9]+)-tao-(.+)-([0-9a-f]{40})-[0-9]+-[0-9]+$ ]]; then
+            echo "::error::Invalid monthly backport head ref."
+            exit 1
+          fi
+          SOURCE_PR="${BASH_REMATCH[1]}"
+          PLATFORM_TAG="${BASH_REMATCH[2]}"
+          PLATFORM_COMMIT="${BASH_REMATCH[3]}"
+          if ! [[ "$PLATFORM_TAG" =~ ^((construct-)?[0-9]{4}\.(0[1-9]|1[0-2]))(\.[1-9][0-9]*)?$ ]]; then
+            echo "::error::Invalid TAO release tag in monthly backport head ref."
+            exit 1
+          fi
+          PLATFORM_LINE="${BASH_REMATCH[1]}"
+          REPO_VISIBILITY="$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)"
+          case "$REPO_VISIBILITY:$PLATFORM_TAG" in
+            private:construct-*|internal:construct-*|public:[0-9]*) ;;
+            *) echo "::error::TAO release does not match the visibility of the extension repository."; exit 1 ;;
+          esac
+
+          {
+            echo "platform_tag=$PLATFORM_TAG"
+            echo "platform_commit=$PLATFORM_COMMIT"
+            echo "platform_line=$PLATFORM_LINE"
+            echo "source_pr=$SOURCE_PR"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -359,7 +402,7 @@ jobs:
         env:
           VERSION_PREFIX: ${{ inputs.VERSION_PREFIX }}
           RELEASE_VERSION: ${{ inputs.RELEASE_VERSION }}
-          TAO_BUILD_FE: ${{ inputs.TAO_BUILD_FE }}
+          TAO_BUILD_FE: ${{ steps.backport_snapshot.outputs.platform_tag != '' && 'yes' || inputs.TAO_BUILD_FE }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
         run: |
@@ -476,6 +519,8 @@ jobs:
           BASE_TAG: ${{ inputs.BASE_TAG }}
           BACKPORT: ${{ inputs.BACKPORT }}
           RELEASE_VERSION: ${{ inputs.RELEASE_VERSION }}
+          PLATFORM_LINE: ${{ steps.backport_snapshot.outputs.platform_line }}
+          SOURCE_PR: ${{ steps.backport_snapshot.outputs.source_pr }}
         run: |
           LATEST_TAG="${{ env.LATEST_TAG }}"
 
@@ -524,12 +569,22 @@ jobs:
           fi
 
           if git rev-parse -q --verify "refs/tags/$NEW_TAG" >/dev/null; then
-            if [ -n "$RELEASE_VERSION" ]; then
+            if [ -n "$PLATFORM_LINE" ]; then
+              ANNOTATION="$(git for-each-ref --format='%(contents)' "refs/tags/$NEW_TAG")"
+              if [ "$(git rev-parse "refs/tags/$NEW_TAG^{commit}")" != "$(git rev-parse HEAD)" ] \
+                || ! grep -Fxq "TAO-Backport-Line: $PLATFORM_LINE" <<< "$ANNOTATION" \
+                || ! grep -Fxq "TAO-Backport-Source: $SOURCE_PR" <<< "$ANNOTATION"; then
+                echo "::error::Reserved tag $NEW_TAG already belongs to another release."
+                exit 1
+              fi
+              echo "reuse_existing_tag=true" >> "$GITHUB_OUTPUT"
+            elif [ -n "$RELEASE_VERSION" ]; then
               echo "::error::Manual release version '$NEW_TAG' already exists."
+              exit 1
             else
               echo "::error::Calculated next tag '$NEW_TAG' already exists. Adjust the release baseline (BASE_TAG) or handle this release manually."
+              exit 1
             fi
-            exit 1
           fi
 
           echo "New tag: $NEW_TAG"
@@ -552,10 +607,10 @@ jobs:
 
       - name: Detect frontend changes
         id: detect_fe_changes
-        if: env.SKIP_RELEASE != 'true'
+        if: env.SKIP_RELEASE != 'true' && steps.new_version.outputs.reuse_existing_tag != 'true'
         env:
           TAO_FE_FILE_PATTERNS: ${{ inputs.TAO_FE_FILE_PATTERNS }}
-          TAO_BUILD_FE: ${{ inputs.TAO_BUILD_FE }}
+          TAO_BUILD_FE: ${{ steps.backport_snapshot.outputs.platform_tag != '' && 'yes' || inputs.TAO_BUILD_FE }}
         run: |
           NEEDS_FE_BUILD=false
           TAO_BUILD_FE="$(printf '%s' "${TAO_BUILD_FE:-auto}" | tr '[:upper:]' '[:lower:]')"
@@ -609,7 +664,7 @@ jobs:
 
       - name: Detect locale changes
         id: detect_locale_changes
-        if: env.SKIP_RELEASE != 'true'
+        if: env.SKIP_RELEASE != 'true' && steps.new_version.outputs.reuse_existing_tag != 'true'
         env:
           TAO_LOCALE_FILE_PATTERNS: ${{ inputs.TAO_LOCALE_FILE_PATTERNS }}
           TAO_BUILD_LOCALE: ${{ inputs.TAO_BUILD_LOCALE }}
@@ -777,6 +832,8 @@ jobs:
       NEEDS_FE_BUILD: ${{ needs.plan.outputs.needs_fe_build }}
       NEEDS_LOCALE_COMPILE: ${{ needs.plan.outputs.needs_locale_compile }}
       CHANGED_LOCALES: ${{ needs.plan.outputs.changed_locales }}
+      PLATFORM_TAG: ${{ needs.plan.outputs.platform_tag }}
+      PLATFORM_COMMIT: ${{ needs.plan.outputs.platform_commit }}
 
     steps:
       - name: Checkout repository
@@ -798,6 +855,7 @@ jobs:
         with:
           php-version: ${{ inputs.PHP_VERSION }}
           tools: composer:v2
+          extensions: ${{ needs.plan.outputs.platform_tag != '' && 'gd, zip' || '' }}
           coverage: none
 
       - name: Setup Node.js for frontend bundles
@@ -814,6 +872,9 @@ jobs:
           GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
           NODE_AUTH_TOKEN: ${{ secrets.CI_NPM_READ_TOKEN }}
           TAO_ROOT_PATH: ${{ inputs.TAO_ROOT_PATH }}
+          TAO_EXTENSION_PATH: ${{ inputs.TAO_EXTENSION_PATH }}
+          TAO_EXTENSION_NAME: ${{ inputs.TAO_EXTENSION_NAME }}
+          VERSION_PREFIX: ${{ inputs.VERSION_PREFIX }}
           TAO_COMPOSER_INSTALL_COMMAND: ${{ inputs.TAO_COMPOSER_INSTALL_COMMAND }}
           TAO_COMPOSER_ALLOW_PLUGINS: ${{ inputs.TAO_COMPOSER_ALLOW_PLUGINS }}
           TAO_IS_CORE: ${{ inputs.TAO_IS_CORE }}
@@ -850,7 +911,7 @@ jobs:
             [ "$package_name" = "oat-sa/tao-core" ]
           }
 
-          if is_tao_core_package "$TAO_ROOT_DIR"; then
+          if [ -z "$PLATFORM_TAG" ] && is_tao_core_package "$TAO_ROOT_DIR"; then
             IS_TAO_CORE=true
           else
             IS_TAO_CORE=false
@@ -881,6 +942,97 @@ jobs:
               echo "Allowing Composer plugin: $plugin"
               composer config --no-plugins "allow-plugins.$plugin" true
             done
+          }
+
+          install_backport_dependencies() {
+            local source="$TAO_ROOT_DIR"
+            if [ -n "$TAO_EXTENSION_PATH" ]; then
+              case "$TAO_EXTENSION_PATH" in
+                /*) source="$TAO_EXTENSION_PATH" ;;
+                *) source="$REPO_ROOT/${TAO_EXTENSION_PATH#./}" ;;
+              esac
+            elif [ ! -f "$source/manifest.php" ] && [ -f "$REPO_ROOT/manifest.php" ]; then
+              source="$REPO_ROOT"
+            fi
+            source="$(realpath "$source")"
+            case "$source/" in
+              "$REPO_ROOT/"*) ;;
+              *) echo "::error::The backported extension must be inside the checked out repository."; exit 1 ;;
+            esac
+
+            local package version platform file before after
+            package="$(jq -er '.name | select(type == "string" and length > 0)' "$source/composer.json")"
+            version="${NEW_TAG#"$VERSION_PREFIX"}"
+            case "$PLATFORM_TAG" in
+              construct-*) platform=oat-sa/tao-construct ;;
+              *) platform=oat-sa/tao-community ;;
+            esac
+
+            TAO_ROOT_DIR="$(mktemp -d "$RUNNER_TEMP/tao-backport.XXXXXX")"
+            cd "$TAO_ROOT_DIR"
+            echo "Building $package $version against $platform@$PLATFORM_TAG ($PLATFORM_COMMIT)."
+            for file in composer.json composer.lock; do
+              gh api -H 'Accept: application/vnd.github.raw+json' "repos/$platform/contents/$file?ref=$PLATFORM_COMMIT" > "$file"
+            done
+            if ! jq -e --arg pkg "$package" 'any(.packages[]; .name == $pkg)' composer.lock >/dev/null; then
+              echo "::error::$package is missing from the recorded TAO lockfile."
+              exit 1
+            fi
+
+            locked_dependencies() {
+              jq -ce --arg pkg "$package" '
+                [(.packages[], .["packages-dev"][]?) | select(.name != $pkg) |
+                 {name, version, source: .source.reference, dist: .dist.reference}] | sort_by(.name)
+              ' composer.lock
+            }
+
+            before="$(locked_dependencies)"
+            # Only the backport needs discovery. Composer installs other packages from their locked URLs.
+            jq --arg pkg "$package" --arg version "$version" --arg path "$source" '
+              {type: "path", url: $path, options: {symlink: false, versions: {($pkg): $version}}} as $local |
+              .require[$pkg] = $version |
+              del(.["require-dev"][$pkg]) |
+              .repositories = [$local, {"packagist.org": false}]
+            ' composer.json > composer-backport.json
+            mv composer-backport.json composer.json
+            allow_composer_plugins "$TAO_COMPOSER_ALLOW_PLUGINS"
+
+            # Match the PHP platform exceptions used by the TAO platform release tools.
+            local flags=(--no-interaction --prefer-dist --no-progress
+              --ignore-platform-req=ext-opentelemetry --ignore-platform-req=ext-grpc)
+            git config --global --replace-all url.https://github.com/.insteadOf git@github.com: '^git@github\.com:$'
+            git config --global --replace-all url.https://github.com/.insteadOf ssh://git@github.com/ '^ssh://git@github\.com/$'
+            if ! composer update "$package" --no-install --no-plugins --no-scripts "${flags[@]}"; then
+              echo "::error::Could not install $package $version with the locked dependencies of $platform@$PLATFORM_TAG."
+              exit 1
+            fi
+            after="$(locked_dependencies)"
+            if [ "$before" != "$after" ]; then
+              diff -u <(jq . <<< "$before") <(jq . <<< "$after") || true
+              echo "::error::Resolving the backport changed another package from the TAO lockfile."
+              exit 1
+            fi
+            if ! jq -e --arg pkg "$package" --arg version "$version" --arg path "$source" '
+                any(.packages[]; .name == $pkg and .version == $version and .dist.type == "path" and .dist.url == $path)
+              ' composer.lock >/dev/null; then
+              echo "::error::The generated lockfile does not use the checked-out backport for $package."
+              exit 1
+            fi
+            composer install "${flags[@]}"
+
+            # Install a copy so Grunt and Sass resolve sibling extensions inside this TAO workspace.
+            local installed="$TAO_ROOT_DIR/$TAO_EXTENSION_NAME"
+            if [ ! -f "$installed/manifest.php" ] || [ -L "$installed" ] \
+                || [ "$(jq -r '.name' "$installed/composer.json")" != "$package" ]; then
+              echo "::error::Composer did not install $package at $installed."
+              exit 1
+            fi
+            {
+              echo "TAO_ROOT_DIR=$TAO_ROOT_DIR"
+              echo "EXTENSION_DIR=$installed"
+              echo "EXPECTED_EXTENSION_DIR=$installed"
+              echo "PHYSICAL_EXTENSION_DIR=$source"
+            } >> "$GITHUB_ENV"
           }
 
           install_tao_composer_dependencies() {
@@ -970,7 +1122,9 @@ jobs:
             mkdir -p "$tao_dir/views/locales/en-US/"
             mkdir -p config/
             touch index.php
-            echo "$messages_json" > "$tao_dir/views/locales/en-US/messages.json"
+            if [ -z "$PLATFORM_TAG" ] || [ ! -e "$tao_dir/views/locales/en-US/messages.json" ]; then
+              echo "$messages_json" > "$tao_dir/views/locales/en-US/messages.json"
+            fi
           }
 
           prepare_tao_frontend_workspace() {
@@ -986,7 +1140,9 @@ jobs:
             mkdir -p config/
             touch taoQtiItem/views/js/mathjax/MathJax.js
             touch index.php
-            echo "$messages_json" > "$tao_dir/views/locales/en-US/messages.json"
+            if [ -z "$PLATFORM_TAG" ] || [ ! -e "$tao_dir/views/locales/en-US/messages.json" ]; then
+              echo "$messages_json" > "$tao_dir/views/locales/en-US/messages.json"
+            fi
           }
 
           prepare_tao_workspace() {
@@ -996,6 +1152,12 @@ jobs:
               prepare_tao_locale_workspace "$TAO_ROOT_DIR"
             fi
           }
+
+          if [ -n "$PLATFORM_TAG" ]; then
+            install_backport_dependencies
+            prepare_tao_workspace
+            exit 0
+          fi
 
           if [ -n "$TAO_COMPOSER_INSTALL_COMMAND" ]; then
             echo "Running TAO composer install command in $TAO_ROOT_DIR"
@@ -1011,7 +1173,7 @@ jobs:
           prepare_tao_workspace
 
       - name: Resolve TAO extension context
-        if: needs.plan.outputs.needs_fe_build == 'true' || needs.plan.outputs.needs_locale_compile == 'true'
+        if: needs.plan.outputs.platform_tag == '' && (needs.plan.outputs.needs_fe_build == 'true' || needs.plan.outputs.needs_locale_compile == 'true')
         env:
           TAO_ROOT_PATH: ${{ inputs.TAO_ROOT_PATH }}
           TAO_EXTENSION_NAME: ${{ inputs.TAO_EXTENSION_NAME }}
@@ -1171,7 +1333,7 @@ jobs:
             echo "Linked $root/views/js/loader -> loader for bundle/transform compatibility"
           }
 
-          prepare_extension_frontend_layout "$PHYSICAL_EXTENSION_DIR"
+          prepare_extension_frontend_layout "$EXTENSION_DIR"
 
           EXTENSION_NAME_LOWER=$(printf '%s' "$TAO_EXTENSION_NAME" | tr '[:upper:]' '[:lower:]')
           BUNDLE_TASK_FILE="$EXTENSION_DIR/views/build/grunt/bundle.js"
@@ -1365,8 +1527,8 @@ jobs:
           cd "$TAO_ROOT_DIR"
 
           TRANSLATE_SCRIPT=""
-          if [ -f "$PHYSICAL_EXTENSION_DIR/scripts/taoTranslate.php" ]; then
-            TRANSLATE_SCRIPT="$PHYSICAL_EXTENSION_DIR/scripts/taoTranslate.php"
+          if [ -f "$EXTENSION_DIR/scripts/taoTranslate.php" ]; then
+            TRANSLATE_SCRIPT="$EXTENSION_DIR/scripts/taoTranslate.php"
           elif [ -f "$TAO_ROOT_DIR/tao/scripts/taoTranslate.php" ]; then
             TRANSLATE_SCRIPT="$TAO_ROOT_DIR/tao/scripts/taoTranslate.php"
           elif [ -f "$TAO_ROOT_DIR/scripts/taoTranslate.php" ]; then
@@ -1437,6 +1599,9 @@ jobs:
               echo "Linked tao-core locale discovery path: $TAO_LOCALE_DISCOVERY_LINK -> $TAO_LOCALE_DISCOVERY_TARGET"
             fi
 
+          fi
+
+          if [ "${IS_TAO_CORE:-}" = "true" ] || { [ -n "$PLATFORM_TAG" ] && [ "$EXTENSION_DIR" = "$TAO_ROOT_DIR/tao" ]; }; then
             # tao-core manifest.php evaluates ROOT_URL while being required by standalone
             # taoTranslate. translate_start.php does not define it, and this only bites
             # when the checkout itself is the root extension (tao-core). Keep the stub
@@ -1511,6 +1676,21 @@ jobs:
           fi
 
           REPO_ROOT="$GITHUB_WORKSPACE"
+
+          if [ -n "$PLATFORM_TAG" ]; then
+            ASSET_DIRS=()
+            if [ "$NEEDS_FE_BUILD" = true ]; then ASSET_DIRS+=(views loader); fi
+            if [ "$NEEDS_LOCALE_COMPILE" = true ]; then ASSET_DIRS+=(locales); fi
+            for ASSET_DIR in "${ASSET_DIRS[@]}"; do
+              [ -d "$EXTENSION_DIR/$ASSET_DIR" ] || continue
+              EXCLUDES=(--exclude=node_modules --exclude=.sass-cache --exclude=package-lock.json)
+              if [ "$ASSET_DIR" = views ] && [ -L "$EXTENSION_DIR/views/js/loader" ]; then
+                EXCLUDES+=(--exclude=/js/loader)
+              fi
+              mkdir -p "$PHYSICAL_EXTENSION_DIR/$ASSET_DIR"
+              rsync -a --delete "${EXCLUDES[@]}" "$EXTENSION_DIR/$ASSET_DIR/" "$PHYSICAL_EXTENSION_DIR/$ASSET_DIR/"
+            done
+          fi
 
           # Drop the temporary $TAO_EXTENSION_NAME -> source symlink so it is not committed
           # as a nested duplicate of the extension.
@@ -1738,6 +1918,8 @@ jobs:
           RELEASE_REF: ${{ inputs.RELEASE_REF }}
           BOT_USER_NAME: ${{ inputs.BOT_USER_NAME }}
           BOT_USER_EMAIL: ${{ inputs.BOT_USER_EMAIL }}
+          PLATFORM_LINE: ${{ needs.plan.outputs.platform_line }}
+          SOURCE_PR: ${{ needs.plan.outputs.source_pr }}
         run: |
           set -euo pipefail
 
@@ -1746,7 +1928,14 @@ jobs:
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
           git fetch origin "$RELEASE_REF"
           git checkout "$RELEASE_REF"
-          git pull origin "$RELEASE_REF"
+          if [ -n "$PLATFORM_LINE" ]; then
+            if [ "$(git rev-parse HEAD)" != "$(git rev-parse FETCH_HEAD)" ]; then
+              echo "::error::$RELEASE_REF changed during the build. Rerun the release for the new tip."
+              exit 1
+            fi
+          else
+            git pull origin "$RELEASE_REF"
+          fi
 
           RELEASE_COMMIT="$(git rev-parse HEAD)"
           git fetch origin "refs/tags/${NEW_TAG}:refs/tags/${NEW_TAG}" 2>/dev/null || true
@@ -1757,9 +1946,22 @@ jobs:
               echo "::error::Tag ${NEW_TAG} already exists on ${EXISTING_TAG_COMMIT}, but this release targets ${RELEASE_COMMIT}."
               exit 1
             fi
+            if [ -n "$PLATFORM_LINE" ]; then
+              ANNOTATION="$(git for-each-ref --format='%(contents)' "refs/tags/$NEW_TAG")"
+              if ! grep -Fxq "TAO-Backport-Line: $PLATFORM_LINE" <<< "$ANNOTATION" \
+                || ! grep -Fxq "TAO-Backport-Source: $SOURCE_PR" <<< "$ANNOTATION"; then
+                echo "::error::Tag $NEW_TAG already exists without the expected TAO backport metadata."
+                exit 1
+              fi
+            fi
             echo "Tag ${NEW_TAG} already exists on the intended commit. Skipping tag creation."
           else
-            git tag -a "${NEW_TAG}" -m "Backport release ${NEW_TAG}"
+            TAG_MESSAGE="Backport release $NEW_TAG"
+            if [ -n "$PLATFORM_LINE" ]; then
+              printf -v TAG_MESSAGE '%s\n\nTAO-Backport-Line: %s\nTAO-Backport-Source: %s\nTAO-Backport-Snapshot: %s (%s)' \
+                "$TAG_MESSAGE" "$PLATFORM_LINE" "$SOURCE_PR" "$PLATFORM_TAG" "$PLATFORM_COMMIT"
+            fi
+            git tag -a "$NEW_TAG" -m "$TAG_MESSAGE"
             git push origin "${NEW_TAG}"
           fi
 
