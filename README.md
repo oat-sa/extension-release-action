@@ -69,7 +69,7 @@ before requesting the next one. Versions use a fourth number, starting at
 or releases.
 
 Merge the generated backport PR to publish. With the default `TAO_BUILD_FE: auto`,
-changed frontend sources, build config, `package.json`, or dependency lockfiles
+changed frontend sources, build config, `package.json`, or `package-lock.json`
 trigger the available Sass and bundle tasks. Paths under `locales/` are handled
 by the separate locale step. When a build runs, it uses the recorded platform
 dependencies and stops if installing the backported extension requires another

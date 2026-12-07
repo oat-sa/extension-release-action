@@ -232,6 +232,12 @@ jobs:
           PARENT_REF="$BASE_TAG"
           TAG_LINES="$(git for-each-ref --sort=-version:refname \
             --format='%(refname:strip=2)%09%(objecttype)%09%(trailers:key=TAO-Backport-Line,valueonly,separator=%2C)' refs/tags)"
+          # Check the locked backport before a newer tag can end the search.
+          BASE_TAG_LINE="$(awk -F '\t' -v tag="$BASE_TAG" '$1 == tag && $2 == "tag" { print $3 }' <<< "$TAG_LINES")"
+          if matches_platform_line "$BASE_TAG_LINE" && ! is_published "$BASE_TAG"; then
+            echo "::error::Backport $BASE_TAG must publish a GitHub Release before the next backport to $BACKPORT_TARGET."
+            exit 1
+          fi
           while IFS=$'\t' read -r TAG OBJECT_TYPE TAG_LINE; do
             [ "$OBJECT_TYPE" = tag ] && matches_platform_line "$TAG_LINE" || continue
             if git merge-base --is-ancestor "refs/tags/$TAG" "refs/tags/$BASE_TAG"; then

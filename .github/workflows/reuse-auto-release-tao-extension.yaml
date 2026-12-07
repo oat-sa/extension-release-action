@@ -164,7 +164,7 @@ on:
         description: 'Extended regex for frontend sources, build config, and dependency files that require a frontend rebuild.'
         required: false
         type: string
-        default: '\.(js|jsx|ts|tsx|mjs|cjs|css|scss|sass|less|vue|html|tpl)$|views/build/|(^|/)(package(-lock)?\.json|npm-shrinkwrap\.json|(composer|yarn)\.lock|pnpm-lock\.yaml|bun\.lockb?)$'
+        default: '\.(js|jsx|ts|tsx|mjs|cjs|css|scss|sass|less|vue|html|tpl)$|views/build/|(^|/)package(-lock)?\.json$'
       TAO_LOCALE_FILE_PATTERNS:
         description: 'Extended regex matched against changed file paths to decide if locale compilation is required.'
         required: false
@@ -779,6 +779,11 @@ jobs:
             if [ "$BACKPORT" = "true" ] && [[ "/$FILE" == */locales/* ]]; then
               continue
             fi
+
+            # Keep the build directory pattern from matching Composer and other lockfiles.
+            case "${FILE##*/}" in
+              composer.json|*.lock|npm-shrinkwrap.json|pnpm-lock.yaml|bun.lockb) continue ;;
+            esac
 
             if echo "$FILE" | grep -qiE "$TAO_FE_FILE_PATTERNS"; then
               echo "Frontend rebuild required due to changed file: $FILE"
@@ -1515,11 +1520,14 @@ jobs:
               *) BUILD_WORKDIR="$TAO_ROOT_DIR/${BUILD_WORKDIR#./}" ;;
             esac
 
-            # Prefer the extension's own views/build (tao-core) when the default
-            # tao/views/build path is missing or is not a real TAO core install.
+            # Monthly backports copy generated assets from the installed extension.
+            EXTENSION_BUILD_DIR="$PHYSICAL_EXTENSION_DIR/views/build"
+            if [ -n "$PLATFORM_TAG" ]; then
+              EXTENSION_BUILD_DIR="$EXTENSION_DIR/views/build"
+            fi
             if { [ ! -d "$BUILD_WORKDIR" ] || [ ! -f "$BUILD_WORKDIR/package.json" ]; } \
-              && [ -f "$PHYSICAL_EXTENSION_DIR/views/build/package.json" ]; then
-              BUILD_WORKDIR="$PHYSICAL_EXTENSION_DIR/views/build"
+              && [ -f "$EXTENSION_BUILD_DIR/package.json" ]; then
+              BUILD_WORKDIR="$EXTENSION_BUILD_DIR"
             fi
 
             if { [ ! -d "$BUILD_WORKDIR" ] || [ ! -f "$BUILD_WORKDIR/package.json" ]; } \
