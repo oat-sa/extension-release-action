@@ -388,6 +388,7 @@ jobs:
         if: steps.monthly.outputs.existing_pr_number == ''
         env:
           GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
+          REPO_TOKEN: ${{ github.token }}
           SOURCE_PR_NUMBER: ${{ inputs.SOURCE_PR_NUMBER }}
           REPO_OWNER: ${{ github.repository_owner }}
           REPO_NAME: ${{ github.event.repository.name }}
@@ -399,6 +400,16 @@ jobs:
           git config --global user.name "$BOT_USER_NAME"
           git config --global user.email "$BOT_USER_EMAIL"
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+
+          push_backport_branch() {
+            # Push with the Actions token to avoid running workflows from historical tags.
+            if git -c remote.origin.pushurl="https://x-access-token:${REPO_TOKEN}@github.com/$GITHUB_REPOSITORY.git" push origin "$1"; then
+              return 0
+            fi
+            [ "$GH_TOKEN" != "$REPO_TOKEN" ] || return 1
+            echo "::warning::Could not push $1 with GITHUB_TOKEN. Retrying with SEMVER_GH_TOKEN."
+            git push origin "$1"
+          }
 
           TMP_BRANCH="tmp-backport-pr-${SOURCE_PR_NUMBER}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           if [ -n "${PLATFORM_TAG:-}" ]; then
@@ -437,7 +448,7 @@ jobs:
             else
               git fetch origin "refs/tags/${PARENT_REF}:refs/tags/${PARENT_REF}"
               git checkout -B "$BACKPORT_BRANCH" "refs/tags/${PARENT_REF}"
-              git push origin "$BACKPORT_BRANCH"
+              push_backport_branch "$BACKPORT_BRANCH"
             fi
           fi
 
@@ -477,8 +488,7 @@ jobs:
             fi
           fi
 
-          git push origin --delete "$TMP_BRANCH" 2>/dev/null || true
-          git push origin "$TMP_BRANCH"
+          push_backport_branch "$TMP_BRANCH"
           echo "conflict=false" >> "$GITHUB_OUTPUT"
 
       - name: Reserve the next four-part extension version
@@ -487,6 +497,7 @@ jobs:
         env:
           VERSION_PREFIX: ${{ inputs.VERSION_PREFIX }}
           GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
+          REPO_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
@@ -499,6 +510,11 @@ jobs:
           HEADS="$(git ls-remote --refs --heads origin 'refs/heads/backport/*' | cut -f2)"
           TAGS="$(git ls-remote --refs --tags origin "refs/tags/$VERSION_PREFIX$VERSION_ANCHOR.*" | cut -f2)"
 
+          create_backport_ref() {
+            GH_TOKEN="$1" gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/heads/$BRANCH" -f sha="$PARENT_COMMIT"
+          }
+
           for ((N = 10#${FOURTH:-0} + 1; ; N++)); do
             VERSION="$VERSION_ANCHOR.$N"
             TAG="$VERSION_PREFIX$VERSION"
@@ -507,14 +523,23 @@ jobs:
             grep -Fxq "refs/tags/$TAG" <<< "$TAGS" && continue
             grep -Fxq "refs/heads/$BRANCH" <<< "$HEADS" && continue
 
-            if RESULT="$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-                -f ref="refs/heads/$BRANCH" -f sha="$PARENT_COMMIT" 2>&1)"; then
+            if RESULT="$(create_backport_ref "$REPO_TOKEN" 2>&1)"; then
               break
             fi
-            if ! git ls-remote --exit-code origin "refs/heads/$BRANCH" >/dev/null; then
-              echo "::error::Failed to reserve $BRANCH. $RESULT"
-              exit 1
+            if git ls-remote --exit-code origin "refs/heads/$BRANCH" >/dev/null; then
+              continue
             fi
+            if [ "$GH_TOKEN" != "$REPO_TOKEN" ]; then
+              echo "::warning::Could not reserve $BRANCH with GITHUB_TOKEN. Retrying with SEMVER_GH_TOKEN."
+              if RESULT="$(create_backport_ref "$GH_TOKEN" 2>&1)"; then
+                break
+              fi
+              if git ls-remote --exit-code origin "refs/heads/$BRANCH" >/dev/null; then
+                continue
+              fi
+            fi
+            echo "::error::Failed to reserve $BRANCH. $RESULT"
+            exit 1
           done
 
           {
@@ -530,7 +555,7 @@ jobs:
       - name: Comment on source pull request when cherry-pick fails
         if: steps.cherry_pick.outputs.conflict == 'true'
         env:
-          GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
           SOURCE_PR_NUMBER: ${{ inputs.SOURCE_PR_NUMBER }}
         run: |
           set -euo pipefail
@@ -555,6 +580,7 @@ jobs:
         if: steps.monthly.outputs.existing_pr_number == '' && steps.cherry_pick.outputs.conflict == 'false'
         env:
           GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
+          REPO_TOKEN: ${{ github.token }}
           SOURCE_PR_NUMBER: ${{ inputs.SOURCE_PR_NUMBER }}
           REPO_OWNER: ${{ github.repository_owner }}
           REPO_NAME: ${{ github.event.repository.name }}
@@ -609,4 +635,4 @@ jobs:
           PR_NUMBER=$(gh pr list --head "$TMP_BRANCH" --base "$BACKPORT_BRANCH" --state open --json number --jq '.[0].number')
           echo "backport_pr_number=${PR_NUMBER}" >> "$GITHUB_OUTPUT"
 
-          gh pr comment "$SOURCE_PR_NUMBER" --body "Opened backport pull request #${PR_NUMBER} for \`${NEW_TAG}\` (release line \`${BASE_TAG}\`)."
+          GH_TOKEN="$REPO_TOKEN" gh pr comment "$SOURCE_PR_NUMBER" --body "Opened backport pull request #${PR_NUMBER} for \`${NEW_TAG}\` (release line \`${BASE_TAG}\`)."
