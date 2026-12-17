@@ -36,6 +36,7 @@ Dir.mktmpdir do |dir|
     'GITHUB_RUN_ID' => '42',
     'GITHUB_RUN_ATTEMPT' => '1',
     'GITHUB_EVENT_NAME' => 'issue_comment',
+    'GITHUB_WORKFLOW_REF' => 'test/extension/.github/workflows/backport.yml@refs/heads/main',
     'SOURCE_PR_NUMBER' => '7',
     'VERSION_PREFIX' => 'v',
     'GH_TOKEN' => 'test',
@@ -49,6 +50,8 @@ Dir.mktmpdir do |dir|
         'pr view 7 --repo test/extension --json state,mergedAt') echo '{"state":"MERGED"}' ;;
         'api repos/test/extension/git/ref/heads/release%2Fv1.2.4 --jq .ref') echo 'refs/heads/release/v1.2.4' ;;
         'pr list --repo test/extension --base release/v1.2.4 --state open '*) ;;
+        'pr list --repo test/extension --base release/v1.2.4 --state all '*)
+          printf '%s\n' "${RESERVATION_HEAD:-}" ;;
         'api /repos/test/extension/pulls/7/commits '*) echo 'source-commit' ;;
         'pr view 7 --json title --jq .title') echo 'Source PR' ;;
         'pr create --title Backport #7 to release/v1.2.4 '*' --base release/v1.2.4 --head tmp-branch-backport-pr-7-42-1') ;;
@@ -86,7 +89,13 @@ Dir.mktmpdir do |dir|
   BASH
   File.write(env.fetch('GITHUB_OUTPUT'), '')
   pick = pick.gsub('/tmp/backport_commits.txt', File.join(dir, 'commits'))
-  actual = run_step(stub_gh + stub_git + pick, env.merge('TARGET_BRANCH' => 'release/v1.2.4'))
+  branch_env = env.merge('TARGET_BRANCH' => 'release/v1.2.4')
+  reserved_env = branch_env.merge('RESERVATION_HEAD' => 'tmp-backport-pr-6-tao-2026.10-snapshot')
+  script = pick.gsub('${{ github.repository }}', 'test/extension')
+  stdout, stderr, status = Open3.capture3(reserved_env, 'bash', '-c', stub_gh + stub_git + script)
+  abort "Expected a monthly reservation error: #{stdout}#{stderr}" unless
+    status.exitstatus == 1 && stdout.include?('release/v1.2.4 is reserved for a monthly backport')
+  actual = run_step(stub_gh + stub_git + pick, branch_env)
   abort 'Cherry-pick did not complete' unless actual == ['conflict=false']
   env.merge!(File.readlines(env.fetch('GITHUB_ENV'), chomp: true).to_h { |line| line.split('=', 2) })
   File.write(env.fetch('GITHUB_OUTPUT'), '')

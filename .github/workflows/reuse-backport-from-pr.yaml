@@ -475,6 +475,16 @@ jobs:
               --jq "map(select(.isCrossRepository == false and (.headRefName | test(\"^tmp-${TARGET_BRANCH:+branch-}backport-pr-${SOURCE_PR_NUMBER}-[0-9]+-[0-9]+$\")))) | .[0].number // empty"
           }
 
+          reject_monthly_reservation() {
+            local pr_heads
+            pr_heads="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BACKPORT_BRANCH" --state all \
+              --json headRefName,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .headRefName')"
+            if grep -Eq '^tmp-backport-pr-[0-9]+-tao-' <<< "$pr_heads"; then
+              echo "::error::$BACKPORT_BRANCH is reserved for a monthly backport. Use /backport YYYY-MM or specify another RELEASE_VERSION."
+              exit 1
+            fi
+          }
+
           START_REF="refs/tags/${PARENT_REF:-}"
           if [ -n "${PLATFORM_TAG:-}" ]; then
             git fetch --no-tags origin "refs/pull/$SOURCE_PR_NUMBER/head"
@@ -490,15 +500,11 @@ jobs:
             if [ -n "$TARGET_BRANCH" ]; then
               START_REF="refs/remotes/origin/$TARGET_BRANCH"
               git fetch --no-tags origin "refs/heads/$TARGET_BRANCH:$START_REF"
+              reject_monthly_reservation
             else
               git fetch origin "$BACKPORT_BRANCH" 2>/dev/null || true
               if git rev-parse -q --verify "refs/remotes/origin/${BACKPORT_BRANCH}" >/dev/null; then
-                PR_HEADS="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BACKPORT_BRANCH" --state all \
-                  --json headRefName,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .headRefName')"
-                if grep -Eq '^tmp-backport-pr-[0-9]+-tao-' <<< "$PR_HEADS"; then
-                  echo "::error::$BACKPORT_BRANCH is reserved for a monthly backport. Use /backport YYYY-MM or specify another RELEASE_VERSION."
-                  exit 1
-                fi
+                reject_monthly_reservation
                 START_REF="refs/remotes/origin/${BACKPORT_BRANCH}"
               else
                 git fetch origin "refs/tags/${PARENT_REF}:refs/tags/${PARENT_REF}"
