@@ -50,8 +50,13 @@ Dir.mktmpdir do |dir|
         'pr view 7 --repo test/extension --json state,mergedAt') echo '{"state":"MERGED"}' ;;
         'api repos/test/extension/git/ref/heads/release%2Fv1.2.4 --jq .ref') echo 'refs/heads/release/v1.2.4' ;;
         'pr list --repo test/extension --base release/v1.2.4 --state open '*) ;;
-        'pr list --repo test/extension --base release/v1.2.4 --state all '*)
-          printf '%s\n' "${RESERVATION_HEAD:-}" ;;
+        'api --method GET --paginate repos/test/extension/pulls -f base=release/v1.2.4 -f state=all -F per_page=100 --jq '*)
+          {
+            echo '[{"base":{"repo":{"id":1}},"head":{"repo":{"id":2},"ref":"tmp-backport-pr-5-tao-2026.10-snapshot"}}]'
+            if [ -n "${RESERVATION_HEAD:-}" ]; then
+              printf '[{"base":{"repo":{"id":1}},"head":{"repo":{"id":1},"ref":"%s"}}]\n' "$RESERVATION_HEAD"
+            fi
+          } | jq -r "${!#}" ;;
         'api /repos/test/extension/pulls/7/commits '*) echo 'source-commit' ;;
         'pr view 7 --json title --jq .title') echo 'Source PR' ;;
         'pr create --title Backport #7 to release/v1.2.4 '*' --base release/v1.2.4 --head tmp-branch-backport-pr-7-42-1') ;;

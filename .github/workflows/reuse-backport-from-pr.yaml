@@ -477,8 +477,9 @@ jobs:
 
           reject_monthly_reservation() {
             local pr_heads
-            pr_heads="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BACKPORT_BRANCH" --state all \
-              --json headRefName,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .headRefName')"
+            pr_heads="$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/pulls" \
+              -f base="$BACKPORT_BRANCH" -f state=all -F per_page=100 \
+              --jq '.[] | select(.head.repo != null and .head.repo.id == .base.repo.id) | .head.ref')"
             if grep -Eq '^tmp-backport-pr-[0-9]+-tao-' <<< "$pr_heads"; then
               echo "::error::$BACKPORT_BRANCH is reserved for a monthly backport. Use /backport YYYY-MM or specify another RELEASE_VERSION."
               exit 1
