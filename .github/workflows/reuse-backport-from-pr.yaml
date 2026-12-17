@@ -24,8 +24,12 @@ on:
         type: number
       BASE_TAG:
         description: 'TAO release line (YYYY-MM) or extension tag (e.g. v1.2.3).'
-        required: true
+        required: false
         type: string
+      TARGET_BRANCH:
+        description: 'Existing branch to backport onto instead of allocating a release from BASE_TAG.'
+        type: string
+        default: ''
       VERSION_PREFIX:
         description: 'Version tag prefix (e.g. "v").'
         required: false
@@ -82,6 +86,7 @@ jobs:
 
       - name: Resolve TAO release and extension baseline
         id: monthly
+        if: inputs.TARGET_BRANCH == ''
         env:
           BACKPORT_TARGET: ${{ inputs.BASE_TAG }}
           VERSION_PREFIX: ${{ inputs.VERSION_PREFIX }}
@@ -271,7 +276,7 @@ jobs:
 
       - name: Plan backport branch and version
         id: plan
-        if: steps.monthly.outputs.platform_tag == '' && steps.monthly.outputs.existing_pr_number == ''
+        if: inputs.TARGET_BRANCH == '' && steps.monthly.outputs.platform_tag == '' && steps.monthly.outputs.existing_pr_number == ''
         env:
           VERSION_PREFIX: ${{ inputs.VERSION_PREFIX }}
           BASE_TAG_INPUT: ${{ inputs.BASE_TAG }}
@@ -431,6 +436,7 @@ jobs:
           GH_TOKEN: ${{ secrets.SEMVER_GH_TOKEN || github.token }}
           REPO_TOKEN: ${{ github.token }}
           SOURCE_PR_NUMBER: ${{ inputs.SOURCE_PR_NUMBER }}
+          TARGET_BRANCH: ${{ inputs.TARGET_BRANCH }}
           BOT_USER_NAME: ${{ inputs.BOT_USER_NAME }}
           BOT_USER_EMAIL: ${{ inputs.BOT_USER_EMAIL }}
         run: |
@@ -451,7 +457,13 @@ jobs:
           }
 
           TMP_BRANCH="tmp-backport-pr-${SOURCE_PR_NUMBER}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          if [ -n "${PLATFORM_TAG:-}" ]; then
+          if [ -n "$TARGET_BRANCH" ]; then
+            # Explicit branch backports must not trigger the tag-based release workflow.
+            git check-ref-format "refs/heads/$TARGET_BRANCH"
+            BACKPORT_BRANCH="$TARGET_BRANCH"
+            TMP_BRANCH="tmp-branch-backport-pr-${SOURCE_PR_NUMBER}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            echo "BACKPORT_BRANCH=$BACKPORT_BRANCH" >> "$GITHUB_ENV"
+          elif [ -n "${PLATFORM_TAG:-}" ]; then
             # The merge event carries this ref even when GitHub deletes the head branch.
             TMP_BRANCH="tmp-backport-pr-${SOURCE_PR_NUMBER}-tao-${PLATFORM_TAG}-${PLATFORM_COMMIT}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/${PLATFORM_REPO}/${PLATFORM_PACKAGE}"
           fi
@@ -460,10 +472,21 @@ jobs:
           find_existing_backport_pr() {
             gh pr list --repo "${{ github.repository }}" --base "$BACKPORT_BRANCH" --state open \
               --json number,headRefName,isCrossRepository \
-              --jq "map(select(.isCrossRepository == false and (.headRefName | test(\"^tmp-backport-pr-${SOURCE_PR_NUMBER}-[0-9]+-[0-9]+$\")))) | .[0].number // empty"
+              --jq "map(select(.isCrossRepository == false and (.headRefName | test(\"^tmp-${TARGET_BRANCH:+branch-}backport-pr-${SOURCE_PR_NUMBER}-[0-9]+-[0-9]+$\")))) | .[0].number // empty"
           }
 
-          START_REF="refs/tags/${PARENT_REF}"
+          reject_monthly_reservation() {
+            local pr_heads
+            pr_heads="$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/pulls" \
+              -f base="$BACKPORT_BRANCH" -f state=all -F per_page=100 \
+              --jq '.[] | select(.head.repo != null and .head.repo.id == .base.repo.id) | .head.ref')"
+            if grep -Eq '^tmp-backport-pr-[0-9]+-tao-' <<< "$pr_heads"; then
+              echo "::error::$BACKPORT_BRANCH is reserved for a monthly backport. Use /backport YYYY-MM or specify another RELEASE_VERSION."
+              exit 1
+            fi
+          }
+
+          START_REF="refs/tags/${PARENT_REF:-}"
           if [ -n "${PLATFORM_TAG:-}" ]; then
             git fetch --no-tags origin "refs/pull/$SOURCE_PR_NUMBER/head"
           else
@@ -475,19 +498,20 @@ jobs:
               exit 0
             fi
 
-            git fetch origin "$BACKPORT_BRANCH" 2>/dev/null || true
-            if git rev-parse -q --verify "refs/remotes/origin/${BACKPORT_BRANCH}" >/dev/null; then
-              PR_HEADS="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$BACKPORT_BRANCH" --state all \
-                --json headRefName,isCrossRepository --jq '.[] | select(.isCrossRepository == false) | .headRefName')"
-              if grep -Eq '^tmp-backport-pr-[0-9]+-tao-' <<< "$PR_HEADS"; then
-                echo "::error::$BACKPORT_BRANCH is reserved for a monthly backport. Use /backport YYYY-MM or specify another RELEASE_VERSION."
-                exit 1
-              fi
-              START_REF="refs/remotes/origin/${BACKPORT_BRANCH}"
+            if [ -n "$TARGET_BRANCH" ]; then
+              START_REF="refs/remotes/origin/$TARGET_BRANCH"
+              git fetch --no-tags origin "refs/heads/$TARGET_BRANCH:$START_REF"
+              reject_monthly_reservation
             else
-              git fetch origin "refs/tags/${PARENT_REF}:refs/tags/${PARENT_REF}"
-              git checkout -B "$BACKPORT_BRANCH" "refs/tags/${PARENT_REF}"
-              push_backport_branch "$BACKPORT_BRANCH"
+              git fetch origin "$BACKPORT_BRANCH" 2>/dev/null || true
+              if git rev-parse -q --verify "refs/remotes/origin/${BACKPORT_BRANCH}" >/dev/null; then
+                reject_monthly_reservation
+                START_REF="refs/remotes/origin/${BACKPORT_BRANCH}"
+              else
+                git fetch origin "refs/tags/${PARENT_REF}:refs/tags/${PARENT_REF}"
+                git checkout -B "$BACKPORT_BRANCH" "refs/tags/${PARENT_REF}"
+                push_backport_branch "$BACKPORT_BRANCH"
+              fi
             fi
           fi
 
@@ -530,7 +554,7 @@ jobs:
           # Refresh the caller only when the push can fall back to a token with workflow-file access.
           CALLER_WORKFLOW="${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY/"}"
           CALLER_WORKFLOW="${CALLER_WORKFLOW%@*}"
-          if [ "$GITHUB_EVENT_NAME" = "issue_comment" ] \
+          if [ -z "$TARGET_BRANCH" ] && [ "$GITHUB_EVENT_NAME" = "issue_comment" ] \
             && [ "$GH_TOKEN" != "$REPO_TOKEN" ] \
             && [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/"* \
                   && "$CALLER_WORKFLOW" =~ ^\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$ ]] \
@@ -617,13 +641,13 @@ jobs:
           if [ -n "${PLATFORM_TAG:-}" ]; then
             GUIDANCE="No version was reserved. The monthly workflow cannot publish a manually resolved branch. Adapt the changes to apply cleanly to \`$PARENT_REF\` and request a backport from a merged PR containing those changes."
           else
-            GUIDANCE="Please resolve the conflicts manually starting from \`$PARENT_REF\`."
+            GUIDANCE="Please resolve the conflicts manually starting from \`${PARENT_REF:-$BACKPORT_BRANCH}\`."
           fi
 
           BODY="$(cat <<EOF
           :warning: **Automatic backport failed**
 
-          The backport request for release line \`${BASE_TAG}\` could not be applied automatically (cherry-pick conflict).
+          The backport request for target \`${BASE_TAG:-$BACKPORT_BRANCH}\` could not be applied automatically (cherry-pick conflict).
 
           $GUIDANCE
 
@@ -632,7 +656,7 @@ jobs:
           )"
 
           gh pr comment "$SOURCE_PR_NUMBER" --body "$BODY"
-          echo "::error::Cherry-pick conflict while backporting PR #${SOURCE_PR_NUMBER} to ${BASE_TAG}."
+          echo "::error::Cherry-pick conflict while backporting PR #${SOURCE_PR_NUMBER} to ${BASE_TAG:-$BACKPORT_BRANCH}."
           exit 1
 
       - name: Open backport pull request
@@ -663,7 +687,10 @@ jobs:
               "- TAO snapshot: \`$PLATFORM_REPO@$PLATFORM_TAG ($PLATFORM_COMMIT)\`" \
               "- Cherry-picked onto: \`$PARENT_REF\`"
           fi
-          BODY="$(cat <<EOF
+          if [ -z "${NEW_TAG:-}" ]; then
+            BODY="Automated backport of #${SOURCE_PR_NUMBER} onto \`$BACKPORT_BRANCH\`."
+          else
+            BODY="$(cat <<EOF
           Automated backport of #${SOURCE_PR_NUMBER} onto \`${BASE_TAG}\`.
 
           - Source PR: #${SOURCE_PR_NUMBER} — ${SOURCE_TITLE}
@@ -681,10 +708,11 @@ jobs:
           backport_branch=${BACKPORT_BRANCH}
           -->
           EOF
-          )"
+            )"
+          fi
 
           gh pr create \
-            --title "Backport #${SOURCE_PR_NUMBER} to ${NEW_TAG}" \
+            --title "Backport #${SOURCE_PR_NUMBER} to ${NEW_TAG:-$BACKPORT_BRANCH}" \
             --body "$BODY" \
             --base "$BACKPORT_BRANCH" \
             --head "$TMP_BRANCH"
@@ -692,4 +720,9 @@ jobs:
           PR_NUMBER=$(gh pr list --head "$TMP_BRANCH" --base "$BACKPORT_BRANCH" --state open --json number --jq '.[0].number')
           echo "backport_pr_number=${PR_NUMBER}" >> "$GITHUB_OUTPUT"
 
-          GH_TOKEN="$REPO_TOKEN" gh pr comment "$SOURCE_PR_NUMBER" --body "Opened backport pull request #${PR_NUMBER} for \`${NEW_TAG}\` (release line \`${BASE_TAG}\`)."
+          if [ -z "${NEW_TAG:-}" ]; then
+            COMMENT="Opened backport pull request #${PR_NUMBER} for \`$BACKPORT_BRANCH\`."
+          else
+            COMMENT="Opened backport pull request #${PR_NUMBER} for \`${NEW_TAG}\` (release line \`${BASE_TAG}\`)."
+          fi
+          GH_TOKEN="$REPO_TOKEN" gh pr comment "$SOURCE_PR_NUMBER" --body "$COMMENT"
